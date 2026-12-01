@@ -1,3 +1,4 @@
+#include <android/dlext.h>
 #include <android/sensor.h>
 #include <android/looper.h>
 #include <dlfcn.h>
@@ -5,6 +6,7 @@
 #include <sched.h>
 #include <sys/resource.h>
 #include <sys/prctl.h>
+#include <sys/utsname.h>
 #include <unistd.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -264,6 +266,75 @@ private:
 };
 
 }  // namespace gl
+
+// =====================================================================================================
+// ISOLATED CODM 32-BIT ABI HOOKS (Separate namespace from gl and vgyro globals)
+// =====================================================================================================
+
+namespace codm_abi {
+
+using uname_t = int (*)(struct utsname*);
+using android_dlopen_ext_t = void* (*)(const char*, int, const android_dlextinfo*);
+
+static std::atomic<bool> dlopen_hooked{false};
+static std::atomic<bool> uname_hooked{false};
+
+static uname_t orig_uname = nullptr;
+static android_dlopen_ext_t orig_android_dlopen_ext = nullptr;
+
+static int hooked_uname(struct utsname* buf) {
+    int ret = orig_uname(buf);
+    if (ret == 0 && buf != nullptr) {
+        strncpy(buf->machine, "armv7l", sizeof(buf->machine) - 1);
+        buf->machine[sizeof(buf->machine) - 1] = '\0';
+    }
+    return ret;
+}
+
+static void install_uname_hook() {
+    if (uname_hooked.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+
+    void* uname_addr = DobbySymbolResolver("libc.so", "uname");
+    if (!uname_addr) uname_addr = dlsym(RTLD_DEFAULT, "uname");
+    if (!uname_addr) uname_addr = reinterpret_cast<void*>(&uname);
+
+    if (!uname_addr ||
+        DobbyHook(uname_addr,
+                  (dobby_dummy_func_t)hooked_uname,
+                  (dobby_dummy_func_t*)&orig_uname) != 0) {
+        uname_hooked.store(false, std::memory_order_release);
+    }
+}
+
+static void* hooked_android_dlopen_ext(const char* filename, int flags,
+                                       const android_dlextinfo* extinfo) {
+    if (filename != nullptr &&
+        (strstr(filename, "libanogs.so") != nullptr ||
+         strstr(filename, "libunity.so") != nullptr)) {
+        install_uname_hook();
+    }
+    return orig_android_dlopen_ext(filename, flags, extinfo);
+}
+
+static void install_hooks() {
+    if (dlopen_hooked.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+
+    void* dlopen_addr = DobbySymbolResolver(nullptr, "android_dlopen_ext");
+    if (!dlopen_addr) dlopen_addr = dlsym(RTLD_DEFAULT, "android_dlopen_ext");
+
+    if (!dlopen_addr ||
+        DobbyHook(dlopen_addr,
+                  (dobby_dummy_func_t)hooked_android_dlopen_ext,
+                  (dobby_dummy_func_t*)&orig_android_dlopen_ext) != 0) {
+        dlopen_hooked.store(false, std::memory_order_release);
+    }
+}
+
+}  // namespace codm_abi
 
 // =====================================================================================================
 // DUAL PIPELINE: NDK (CODM) & LIBSENSOR/JAVA (BGMI)
@@ -799,9 +870,17 @@ void install_hook(bool is_codm) {
 class GyroModifier : public zygisk::ModuleBase {
 public:
     void onLoad(zygisk::Api* api, JNIEnv* env) override { this->api = api; this->env = env; }
+
     void preAppSpecialize(zygisk::AppSpecializeArgs* args) override {
+        if (!args || !args->nice_name) {
+            api->setOption(zygisk::Option::DLCLOSE_MODULE_LIBRARY);
+            return;
+        }
         const char* process = env->GetStringUTFChars(args->nice_name, nullptr);
-        if (!process) return;
+        if (!process) {
+            api->setOption(zygisk::Option::DLCLOSE_MODULE_LIBRARY);
+            return;
+        }
         static const char* const codm_targets[] = {
             "com.activision.callofduty.shooter",
             "com.garena.game.codm",
@@ -823,10 +902,25 @@ public:
             }
         }
         env->ReleaseStringUTFChars(args->nice_name, process);
+
+        if (!enable_hack) {
+            api->setOption(zygisk::Option::DLCLOSE_MODULE_LIBRARY);
+        }
     }
+
     void postAppSpecialize(const zygisk::AppSpecializeArgs*) override {
-        if (enable_hack) install_hook(is_codm);
+        if (enable_hack) {
+            install_hook(is_codm);
+            if (is_codm) {
+                codm_abi::install_hooks();
+            }
+        }
     }
+
+    void preServerSpecialize(zygisk::ServerSpecializeArgs*) override {
+        api->setOption(zygisk::Option::DLCLOSE_MODULE_LIBRARY);
+    }
+
 private:
     zygisk::Api* api = nullptr;
     JNIEnv* env = nullptr;
