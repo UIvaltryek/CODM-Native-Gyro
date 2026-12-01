@@ -1,11 +1,12 @@
-#include <android/dlext.h>
 #include <android/sensor.h>
 #include <android/looper.h>
 #include <dlfcn.h>
+#include <errno.h>
 #include <pthread.h>
 #include <sched.h>
 #include <sys/resource.h>
 #include <sys/prctl.h>
+#include <sys/system_properties.h>
 #include <sys/utsname.h>
 #include <unistd.h>
 #include <stdint.h>
@@ -268,70 +269,195 @@ private:
 }  // namespace gl
 
 // =====================================================================================================
-// ISOLATED CODM 32-BIT ABI HOOKS (Separate namespace from gl and vgyro globals)
+// ISOLATED CODM 32-BIT ABI SPOOF (4-Layer: JNI Build + os.arch + libc props + uname + 64-bit paths)
 // =====================================================================================================
 
 namespace codm_abi {
 
 using uname_t = int (*)(struct utsname*);
-using android_dlopen_ext_t = void* (*)(const char*, int, const android_dlextinfo*);
+using prop_callback_t = void (*)(void* cookie, const char* name, const char* value, uint32_t serial);
+using prop_read_cb_t = void (*)(const prop_info* pi, prop_callback_t callback, void* cookie);
+using prop_get_t = int (*)(const char* name, char* value);
+using access_t = int (*)(const char* pathname, int mode);
+using faccessat_t = int (*)(int dirfd, const char* pathname, int mode, int flags);
 
-static std::atomic<bool> dlopen_hooked{false};
-static std::atomic<bool> uname_hooked{false};
+static std::atomic<bool> hooked{false};
 
 static uname_t orig_uname = nullptr;
-static android_dlopen_ext_t orig_android_dlopen_ext = nullptr;
+static prop_read_cb_t orig_prop_read_cb = nullptr;
+static prop_get_t orig_prop_get = nullptr;
+static access_t orig_access = nullptr;
+static faccessat_t orig_faccessat = nullptr;
+
+static const char* spoof_abi_prop(const char* name) {
+    if (!name) return nullptr;
+    if (strcmp(name, "ro.product.cpu.abilist64") == 0 ||
+        strcmp(name, "ro.system.product.cpu.abilist64") == 0 ||
+        strcmp(name, "ro.vendor.product.cpu.abilist64") == 0 ||
+        strcmp(name, "ro.odm.product.cpu.abilist64") == 0 ||
+        strcmp(name, "ro.dalvik.vm.isa.arm64") == 0) {
+        return "";
+    }
+    if (strcmp(name, "ro.product.cpu.abilist") == 0 ||
+        strcmp(name, "ro.product.cpu.abilist32") == 0) {
+        return "armeabi-v7a,armeabi";
+    }
+    if (strcmp(name, "ro.product.cpu.abi") == 0) {
+        return "armeabi-v7a";
+    }
+    if (strcmp(name, "ro.product.cpu.abi2") == 0) {
+        return "armeabi";
+    }
+    if (strcmp(name, "ro.zygote") == 0) {
+        return "zygote32";
+    }
+    return nullptr;
+}
+
+static bool is_64bit_sys_path(const char* path) {
+    if (!path) return false;
+    return strcmp(path, "/system/bin/app_process64") == 0 ||
+           strcmp(path, "/system/bin/linker64") == 0 ||
+           strcmp(path, "/system/lib64/libc.so") == 0 ||
+           strcmp(path, "/system/lib64") == 0;
+}
+
+struct PropWrap {
+    prop_callback_t cb;
+    void* cookie;
+};
+
+static void prop_cb_trampoline(void* cookie, const char* name, const char* value, uint32_t serial) {
+    auto* w = static_cast<PropWrap*>(cookie);
+    const char* fake = spoof_abi_prop(name);
+    w->cb(w->cookie, name, fake ? fake : value, serial);
+}
+
+static void hooked_prop_read_cb(const prop_info* pi, prop_callback_t callback, void* cookie) {
+    if (!callback) {
+        orig_prop_read_cb(pi, callback, cookie);
+        return;
+    }
+    PropWrap w{callback, cookie};
+    orig_prop_read_cb(pi, prop_cb_trampoline, &w);
+}
+
+static int hooked_prop_get(const char* name, char* value) {
+    const char* fake = spoof_abi_prop(name);
+    if (fake && value) {
+        size_t n = strlen(fake);
+        if (n >= PROP_VALUE_MAX) n = PROP_VALUE_MAX - 1;
+        memcpy(value, fake, n);
+        value[n] = '\0';
+        return static_cast<int>(n);
+    }
+    return orig_prop_get(name, value);
+}
 
 static int hooked_uname(struct utsname* buf) {
     int ret = orig_uname(buf);
-    if (ret == 0 && buf != nullptr) {
+    if (ret == 0 && buf) {
         strncpy(buf->machine, "armv7l", sizeof(buf->machine) - 1);
         buf->machine[sizeof(buf->machine) - 1] = '\0';
     }
     return ret;
 }
 
-static void install_uname_hook() {
-    if (uname_hooked.exchange(true, std::memory_order_acq_rel)) {
-        return;
+static int hooked_access(const char* pathname, int mode) {
+    if (is_64bit_sys_path(pathname)) {
+        errno = ENOENT;
+        return -1;
     }
-
-    void* uname_addr = DobbySymbolResolver("libc.so", "uname");
-    if (!uname_addr) uname_addr = dlsym(RTLD_DEFAULT, "uname");
-    if (!uname_addr) uname_addr = reinterpret_cast<void*>(&uname);
-
-    if (!uname_addr ||
-        DobbyHook(uname_addr,
-                  (dobby_dummy_func_t)hooked_uname,
-                  (dobby_dummy_func_t*)&orig_uname) != 0) {
-        uname_hooked.store(false, std::memory_order_release);
-    }
+    return orig_access(pathname, mode);
 }
 
-static void* hooked_android_dlopen_ext(const char* filename, int flags,
-                                       const android_dlextinfo* extinfo) {
-    if (filename != nullptr &&
-        (strstr(filename, "libanogs.so") != nullptr ||
-         strstr(filename, "libunity.so") != nullptr)) {
-        install_uname_hook();
+static int hooked_faccessat(int dirfd, const char* pathname, int mode, int flags) {
+    if (is_64bit_sys_path(pathname)) {
+        errno = ENOENT;
+        return -1;
     }
-    return orig_android_dlopen_ext(filename, flags, extinfo);
+    return orig_faccessat(dirfd, pathname, mode, flags);
 }
 
-static void install_hooks() {
-    if (dlopen_hooked.exchange(true, std::memory_order_acq_rel)) {
-        return;
+static void set_static_string(JNIEnv* env, jclass cls, const char* field, const char* val) {
+    jfieldID fid = env->GetStaticFieldID(cls, field, "Ljava/lang/String;");
+    if (!fid || env->ExceptionCheck()) { env->ExceptionClear(); return; }
+    jstring s = env->NewStringUTF(val);
+    if (s) {
+        env->SetStaticObjectField(cls, fid, s);
+        env->DeleteLocalRef(s);
     }
+    if (env->ExceptionCheck()) env->ExceptionClear();
+}
 
-    void* dlopen_addr = DobbySymbolResolver(nullptr, "android_dlopen_ext");
-    if (!dlopen_addr) dlopen_addr = dlsym(RTLD_DEFAULT, "android_dlopen_ext");
-
-    if (!dlopen_addr ||
-        DobbyHook(dlopen_addr,
-                  (dobby_dummy_func_t)hooked_android_dlopen_ext,
-                  (dobby_dummy_func_t*)&orig_android_dlopen_ext) != 0) {
-        dlopen_hooked.store(false, std::memory_order_release);
+static void set_static_string_array(JNIEnv* env, jclass cls, const char* field,
+                                    const char* const* items, jsize count) {
+    jfieldID fid = env->GetStaticFieldID(cls, field, "[Ljava/lang/String;");
+    if (!fid || env->ExceptionCheck()) { env->ExceptionClear(); return; }
+    jclass str_cls = env->FindClass("java/lang/String");
+    if (!str_cls || env->ExceptionCheck()) { env->ExceptionClear(); return; }
+    jobjectArray arr = env->NewObjectArray(count, str_cls, nullptr);
+    if (arr) {
+        for (jsize i = 0; i < count; ++i) {
+            jstring s = env->NewStringUTF(items[i]);
+            env->SetObjectArrayElement(arr, i, s);
+            env->DeleteLocalRef(s);
+        }
+        env->SetStaticObjectField(cls, fid, arr);
+        env->DeleteLocalRef(arr);
     }
+    env->DeleteLocalRef(str_cls);
+    if (env->ExceptionCheck()) env->ExceptionClear();
+}
+
+static void spoof_java_build(JNIEnv* env) {
+    if (!env) return;
+
+    jclass build_cls = env->FindClass("android/os/Build");
+    if (build_cls && !env->ExceptionCheck()) {
+        static const char* const abis32[] = {"armeabi-v7a", "armeabi"};
+        set_static_string(env, build_cls, "CPU_ABI", "armeabi-v7a");
+        set_static_string(env, build_cls, "CPU_ABI2", "armeabi");
+        set_static_string_array(env, build_cls, "SUPPORTED_ABIS", abis32, 2);
+        set_static_string_array(env, build_cls, "SUPPORTED_32_BIT_ABIS", abis32, 2);
+        set_static_string_array(env, build_cls, "SUPPORTED_64_BIT_ABIS", nullptr, 0);
+        env->DeleteLocalRef(build_cls);
+    }
+    if (env->ExceptionCheck()) env->ExceptionClear();
+
+    jclass sys_cls = env->FindClass("java/lang/System");
+    if (sys_cls && !env->ExceptionCheck()) {
+        jmethodID set_prop = env->GetStaticMethodID(
+            sys_cls, "setProperty", "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;");
+        if (set_prop && !env->ExceptionCheck()) {
+            jstring k = env->NewStringUTF("os.arch");
+            jstring v = env->NewStringUTF("armv7l");
+            jobject prev = env->CallStaticObjectMethod(sys_cls, set_prop, k, v);
+            if (prev) env->DeleteLocalRef(prev);
+            env->DeleteLocalRef(k);
+            env->DeleteLocalRef(v);
+        }
+        env->DeleteLocalRef(sys_cls);
+    }
+    if (env->ExceptionCheck()) env->ExceptionClear();
+}
+
+static void install_hooks(JNIEnv* env) {
+    if (hooked.exchange(true, std::memory_order_acq_rel)) return;
+
+    spoof_java_build(env);
+
+    auto hook_libc = [](const char* sym, dobby_dummy_func_t rep, dobby_dummy_func_t* orig) {
+        void* addr = DobbySymbolResolver("libc.so", sym);
+        if (!addr) addr = dlsym(RTLD_DEFAULT, sym);
+        if (addr) DobbyHook(addr, rep, orig);
+    };
+
+    hook_libc("__system_property_read_callback", (dobby_dummy_func_t)hooked_prop_read_cb, (dobby_dummy_func_t*)&orig_prop_read_cb);
+    hook_libc("__system_property_get",           (dobby_dummy_func_t)hooked_prop_get,     (dobby_dummy_func_t*)&orig_prop_get);
+    hook_libc("uname",                           (dobby_dummy_func_t)hooked_uname,        (dobby_dummy_func_t*)&orig_uname);
+    hook_libc("access",                          (dobby_dummy_func_t)hooked_access,       (dobby_dummy_func_t*)&orig_access);
+    hook_libc("faccessat",                       (dobby_dummy_func_t)hooked_faccessat,    (dobby_dummy_func_t*)&orig_faccessat);
 }
 
 }  // namespace codm_abi
@@ -912,7 +1038,7 @@ public:
         if (enable_hack) {
             install_hook(is_codm);
             if (is_codm) {
-                codm_abi::install_hooks();
+                codm_abi::install_hooks(env);
             }
         }
     }
