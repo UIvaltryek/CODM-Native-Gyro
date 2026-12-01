@@ -1,10 +1,19 @@
+#include <android/dlext.h>
 #include <android/sensor.h>
 #include <android/looper.h>
 #include <dlfcn.h>
+#include <elf.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <link.h>
 #include <pthread.h>
 #include <sched.h>
-#include <sys/resource.h>
+#include <stdarg.h>
+#include <sys/mman.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/sysmacros.h>
 #include <sys/system_properties.h>
 #include <sys/utsname.h>
@@ -269,37 +278,64 @@ private:
 }  // namespace gl
 
 // =====================================================================================================
-// ISOLATED CODM 32-BIT ABI SPOOF (Crash-Safe: JNI Build + os.arch + PLT uname + libc prop callback)
+// ISOLATED CODM 32-BIT ABI SPOOF (Active ONLY in armeabi-v7a.so; Zero libc syscall stub inline hooks)
 // =====================================================================================================
 
 namespace codm_abi {
 
+#if defined(__arm__)
+
+#ifndef MFD_CLOEXEC
+#define MFD_CLOEXEC 0x0001U
+#endif
+#ifndef R_ARM_GLOB_DAT
+#define R_ARM_GLOB_DAT 21
+#endif
+#ifndef R_ARM_JUMP_SLOT
+#define R_ARM_JUMP_SLOT 22
+#endif
+
 using uname_t = int (*)(struct utsname*);
 using prop_callback_t = void (*)(void* cookie, const char* name, const char* value, uint32_t serial);
 using prop_read_cb_t = void (*)(const prop_info* pi, prop_callback_t callback, void* cookie);
+using android_dlopen_ext_t = void* (*)(const char*, int, const android_dlextinfo*);
+using dlopen_t = void* (*)(const char*, int);
 
 static std::atomic<bool> hooked{false};
+static std::mutex patch_mtx;
 
-static uname_t orig_uname = nullptr;
+static uname_t orig_javacore_uname = nullptr;
 static prop_read_cb_t orig_prop_read_cb = nullptr;
+static android_dlopen_ext_t orig_android_dlopen_ext = nullptr;
+static dlopen_t orig_art_dlopen = nullptr;
+
+static bool ends_with(const char* s, const char* suffix) {
+    if (!s || !suffix) return false;
+    size_t slen = strlen(s);
+    size_t suflen = strlen(suffix);
+    return slen >= suflen && strcmp(s + slen - suflen, suffix) == 0;
+}
+
+static bool starts_with(const char* s, const char* prefix) {
+    if (!s || !prefix) return false;
+    return strncmp(s, prefix, strlen(prefix)) == 0;
+}
 
 static const char* spoof_abi_prop(const char* name) {
     if (!name) return nullptr;
-    if (strcmp(name, "ro.product.cpu.abilist64") == 0 ||
-        strcmp(name, "ro.system.product.cpu.abilist64") == 0 ||
-        strcmp(name, "ro.vendor.product.cpu.abilist64") == 0 ||
-        strcmp(name, "ro.odm.product.cpu.abilist64") == 0 ||
-        strcmp(name, "ro.dalvik.vm.isa.arm64") == 0) {
+    if (ends_with(name, ".cpu.abilist64") ||
+        starts_with(name, "dalvik.vm.isa.arm64") ||
+        starts_with(name, "ro.dalvik.vm.isa.arm64") ||
+        strstr(name, "zygote_secondary") != nullptr) {
         return "";
     }
-    if (strcmp(name, "ro.product.cpu.abilist") == 0 ||
-        strcmp(name, "ro.product.cpu.abilist32") == 0) {
+    if (ends_with(name, ".cpu.abilist") || ends_with(name, ".cpu.abilist32")) {
         return "armeabi-v7a,armeabi";
     }
-    if (strcmp(name, "ro.product.cpu.abi") == 0) {
+    if (ends_with(name, ".cpu.abi")) {
         return "armeabi-v7a";
     }
-    if (strcmp(name, "ro.product.cpu.abi2") == 0) {
+    if (ends_with(name, ".cpu.abi2")) {
         return "armeabi";
     }
     if (strcmp(name, "ro.zygote") == 0) {
@@ -307,6 +343,121 @@ static const char* spoof_abi_prop(const char* name) {
     }
     return nullptr;
 }
+
+static bool is_64bit_sys_path(const char* path) {
+    if (!path) return false;
+    return strcmp(path, "/system/bin/app_process64") == 0 ||
+           strcmp(path, "/system/bin/linker64") == 0 ||
+           strcmp(path, "/apex/com.android.runtime/bin/linker64") == 0 ||
+           strcmp(path, "/system/lib64") == 0 ||
+           starts_with(path, "/system/lib64/") ||
+           strcmp(path, "/vendor/lib64") == 0 ||
+           starts_with(path, "/vendor/lib64/") ||
+           strcmp(path, "/system_ext/lib64") == 0 ||
+           starts_with(path, "/system_ext/lib64/") ||
+           strcmp(path, "/odm/lib64") == 0 ||
+           starts_with(path, "/odm/lib64/");
+}
+
+static bool is_cpuinfo_path(const char* path) {
+    return path != nullptr && strcmp(path, "/proc/cpuinfo") == 0;
+}
+
+static int make_fake_cpuinfo_fd() {
+    static constexpr const char kFakeCpuInfo[] =
+        "processor\t: 0\n"
+        "model name\t: ARMv7 Processor rev 4 (v7l)\n"
+        "BogoMIPS\t: 26.00\n"
+        "Features\t: half thumb fastmult vfp edsp neon vfpv3 tls vfpv4 idiva idivt vfpd32 lpae evtstrm aes pmull sha1 sha2 crc32\n"
+        "CPU implementer\t: 0x41\n"
+        "CPU architecture: 7\n"
+        "CPU variant\t: 0x1\n"
+        "CPU part\t: 0xd05\n"
+        "CPU revision\t: 0\n\n"
+        "processor\t: 1\n"
+        "model name\t: ARMv7 Processor rev 4 (v7l)\n"
+        "BogoMIPS\t: 26.00\n"
+        "Features\t: half thumb fastmult vfp edsp neon vfpv3 tls vfpv4 idiva idivt vfpd32 lpae evtstrm aes pmull sha1 sha2 crc32\n"
+        "CPU implementer\t: 0x41\n"
+        "CPU architecture: 7\n"
+        "CPU variant\t: 0x1\n"
+        "CPU part\t: 0xd05\n"
+        "CPU revision\t: 0\n\n"
+        "processor\t: 2\n"
+        "model name\t: ARMv7 Processor rev 4 (v7l)\n"
+        "BogoMIPS\t: 26.00\n"
+        "Features\t: half thumb fastmult vfp edsp neon vfpv3 tls vfpv4 idiva idivt vfpd32 lpae evtstrm aes pmull sha1 sha2 crc32\n"
+        "CPU implementer\t: 0x41\n"
+        "CPU architecture: 7\n"
+        "CPU variant\t: 0x1\n"
+        "CPU part\t: 0xd05\n"
+        "CPU revision\t: 0\n\n"
+        "processor\t: 3\n"
+        "model name\t: ARMv7 Processor rev 4 (v7l)\n"
+        "BogoMIPS\t: 26.00\n"
+        "Features\t: half thumb fastmult vfp edsp neon vfpv3 tls vfpv4 idiva idivt vfpd32 lpae evtstrm aes pmull sha1 sha2 crc32\n"
+        "CPU implementer\t: 0x41\n"
+        "CPU architecture: 7\n"
+        "CPU variant\t: 0x1\n"
+        "CPU part\t: 0xd05\n"
+        "CPU revision\t: 0\n\n"
+        "processor\t: 4\n"
+        "model name\t: ARMv7 Processor rev 4 (v7l)\n"
+        "BogoMIPS\t: 26.00\n"
+        "Features\t: half thumb fastmult vfp edsp neon vfpv3 tls vfpv4 idiva idivt vfpd32 lpae evtstrm aes pmull sha1 sha2 crc32\n"
+        "CPU implementer\t: 0x41\n"
+        "CPU architecture: 7\n"
+        "CPU variant\t: 0x1\n"
+        "CPU part\t: 0xd05\n"
+        "CPU revision\t: 0\n\n"
+        "processor\t: 5\n"
+        "model name\t: ARMv7 Processor rev 4 (v7l)\n"
+        "BogoMIPS\t: 26.00\n"
+        "Features\t: half thumb fastmult vfp edsp neon vfpv3 tls vfpv4 idiva idivt vfpd32 lpae evtstrm aes pmull sha1 sha2 crc32\n"
+        "CPU implementer\t: 0x41\n"
+        "CPU architecture: 7\n"
+        "CPU variant\t: 0x1\n"
+        "CPU part\t: 0xd05\n"
+        "CPU revision\t: 0\n\n"
+        "processor\t: 6\n"
+        "model name\t: ARMv7 Processor rev 4 (v7l)\n"
+        "BogoMIPS\t: 26.00\n"
+        "Features\t: half thumb fastmult vfp edsp neon vfpv3 tls vfpv4 idiva idivt vfpd32 lpae evtstrm aes pmull sha1 sha2 crc32\n"
+        "CPU implementer\t: 0x41\n"
+        "CPU architecture: 7\n"
+        "CPU variant\t: 0x1\n"
+        "CPU part\t: 0xd05\n"
+        "CPU revision\t: 0\n\n"
+        "processor\t: 7\n"
+        "model name\t: ARMv7 Processor rev 4 (v7l)\n"
+        "BogoMIPS\t: 26.00\n"
+        "Features\t: half thumb fastmult vfp edsp neon vfpv3 tls vfpv4 idiva idivt vfpd32 lpae evtstrm aes pmull sha1 sha2 crc32\n"
+        "CPU implementer\t: 0x41\n"
+        "CPU architecture: 7\n"
+        "CPU variant\t: 0x1\n"
+        "CPU part\t: 0xd05\n"
+        "CPU revision\t: 0\n\n"
+        "Hardware\t: MT6835\n";
+
+    int fd = static_cast<int>(syscall(SYS_memfd_create, "cpuinfo", MFD_CLOEXEC));
+    if (fd < 0) return -1;
+
+    const char* p = kFakeCpuInfo;
+    size_t rem = sizeof(kFakeCpuInfo) - 1;
+    while (rem > 0) {
+        ssize_t w = write(fd, p, rem);
+        if (w <= 0) {
+            close(fd);
+            return -1;
+        }
+        p += w;
+        rem -= static_cast<size_t>(w);
+    }
+    lseek(fd, 0, SEEK_SET);
+    return fd;
+}
+
+// --- libc prop callback hook ---
 
 struct PropWrap {
     prop_callback_t cb;
@@ -328,8 +479,22 @@ static void hooked_prop_read_cb(const prop_info* pi, prop_callback_t callback, v
     orig_prop_read_cb(pi, prop_cb_trampoline, &w);
 }
 
+// --- Per-library GOT replacement functions (call unhooked libc directly) ---
+
+static int hooked_prop_get(const char* name, char* value) {
+    const char* fake = spoof_abi_prop(name);
+    if (fake && value) {
+        size_t n = strlen(fake);
+        if (n >= PROP_VALUE_MAX) n = PROP_VALUE_MAX - 1;
+        memcpy(value, fake, n);
+        value[n] = '\0';
+        return static_cast<int>(n);
+    }
+    return __system_property_get(name, value);
+}
+
 static int hooked_uname(struct utsname* buf) {
-    int ret = orig_uname ? orig_uname(buf) : uname(buf);
+    int ret = orig_javacore_uname ? orig_javacore_uname(buf) : ::uname(buf);
     if (ret == 0 && buf) {
         strncpy(buf->machine, "armv7l", sizeof(buf->machine) - 1);
         buf->machine[sizeof(buf->machine) - 1] = '\0';
@@ -337,48 +502,296 @@ static int hooked_uname(struct utsname* buf) {
     return ret;
 }
 
+static int hooked_access(const char* pathname, int mode) {
+    if (is_64bit_sys_path(pathname)) {
+        errno = ENOENT;
+        return -1;
+    }
+    return ::access(pathname, mode);
+}
+
+static int hooked_faccessat(int dirfd, const char* pathname, int mode, int flags) {
+    if (is_64bit_sys_path(pathname)) {
+        errno = ENOENT;
+        return -1;
+    }
+    return ::faccessat(dirfd, pathname, mode, flags);
+}
+
+static int hooked_stat(const char* pathname, struct stat* st) {
+    if (is_64bit_sys_path(pathname)) {
+        errno = ENOENT;
+        return -1;
+    }
+    return ::stat(pathname, st);
+}
+
+static int hooked_lstat(const char* pathname, struct stat* st) {
+    if (is_64bit_sys_path(pathname)) {
+        errno = ENOENT;
+        return -1;
+    }
+    return ::lstat(pathname, st);
+}
+
+static int hooked_open(const char* pathname, int flags, ...) {
+    mode_t mode = 0;
+    bool has_mode = (flags & O_CREAT) != 0;
+#ifdef O_TMPFILE
+    if ((flags & O_TMPFILE) == O_TMPFILE) has_mode = true;
+#endif
+    if (has_mode) {
+        va_list ap;
+        va_start(ap, flags);
+        mode = static_cast<mode_t>(va_arg(ap, int));
+        va_end(ap);
+    }
+    if (is_64bit_sys_path(pathname)) {
+        errno = ENOENT;
+        return -1;
+    }
+    if (is_cpuinfo_path(pathname)) {
+        int fd = make_fake_cpuinfo_fd();
+        if (fd >= 0) return fd;
+    }
+    return has_mode ? ::open(pathname, flags, mode) : ::open(pathname, flags);
+}
+
+static int hooked_openat(int dirfd, const char* pathname, int flags, ...) {
+    mode_t mode = 0;
+    bool has_mode = (flags & O_CREAT) != 0;
+#ifdef O_TMPFILE
+    if ((flags & O_TMPFILE) == O_TMPFILE) has_mode = true;
+#endif
+    if (has_mode) {
+        va_list ap;
+        va_start(ap, flags);
+        mode = static_cast<mode_t>(va_arg(ap, int));
+        va_end(ap);
+    }
+    if (is_64bit_sys_path(pathname)) {
+        errno = ENOENT;
+        return -1;
+    }
+    if (is_cpuinfo_path(pathname)) {
+        int fd = make_fake_cpuinfo_fd();
+        if (fd >= 0) return fd;
+    }
+    return has_mode ? ::openat(dirfd, pathname, flags, mode) : ::openat(dirfd, pathname, flags);
+}
+
+// Forward declarations for recursive game-lib dlopen catching
+static void patch_loaded_game_libs();
+static void* hooked_game_dlopen(const char* filename, int flags);
+
+static bool is_target_game_lib(const char* name) {
+    if (!name) return false;
+    return strstr(name, "libunity.so") != nullptr ||
+           strstr(name, "libanogs.so") != nullptr ||
+           strstr(name, "libanort.so") != nullptr ||
+           strstr(name, "libgcloud.so") != nullptr ||
+           strstr(name, "libgcloudcore.so") != nullptr ||
+           strstr(name, "libtgpa.so") != nullptr;
+}
+
+static int get_page_prot(uintptr_t addr) {
+    FILE* fp = fopen("/proc/self/maps", "r");
+    if (!fp) return PROT_READ | PROT_WRITE;
+
+    int prot = PROT_READ | PROT_WRITE;
+    char line[512];
+    while (fgets(line, sizeof(line), fp)) {
+        unsigned long long start = 0, end = 0;
+        char perms[8] = {0};
+        if (sscanf(line, "%llx-%llx %4s", &start, &end, perms) == 3) {
+            if (addr >= static_cast<uintptr_t>(start) && addr < static_cast<uintptr_t>(end)) {
+                prot = 0;
+                if (perms[0] == 'r') prot |= PROT_READ;
+                if (perms[1] == 'w') prot |= PROT_WRITE;
+                if (perms[2] == 'x') prot |= PROT_EXEC;
+                break;
+            }
+        }
+    }
+    fclose(fp);
+    return prot;
+}
+
+static void* resolve_replacement(const char* sym) {
+    if (!sym) return nullptr;
+    if (strcmp(sym, "uname") == 0)                 return reinterpret_cast<void*>(hooked_uname);
+    if (strcmp(sym, "access") == 0)                return reinterpret_cast<void*>(hooked_access);
+    if (strcmp(sym, "faccessat") == 0)             return reinterpret_cast<void*>(hooked_faccessat);
+    if (strcmp(sym, "stat") == 0)                  return reinterpret_cast<void*>(hooked_stat);
+    if (strcmp(sym, "lstat") == 0)                 return reinterpret_cast<void*>(hooked_lstat);
+    if (strcmp(sym, "open") == 0)                  return reinterpret_cast<void*>(hooked_open);
+    if (strcmp(sym, "openat") == 0)                return reinterpret_cast<void*>(hooked_openat);
+    if (strcmp(sym, "__system_property_get") == 0) return reinterpret_cast<void*>(hooked_prop_get);
+    if (strcmp(sym, "dlopen") == 0)                return reinterpret_cast<void*>(hooked_game_dlopen);
+    return nullptr;
+}
+
+static void patch_rel_table(uintptr_t base, const Elf32_Rel* rels, size_t count,
+                            const Elf32_Sym* symtab, const char* strtab, uintptr_t pagesize) {
+    if (!rels || !symtab || !strtab) return;
+    for (size_t i = 0; i < count; ++i) {
+        uint32_t rtype = ELF32_R_TYPE(rels[i].r_info);
+        if (rtype != R_ARM_JUMP_SLOT && rtype != R_ARM_GLOB_DAT) continue;
+        uint32_t sym_idx = ELF32_R_SYM(rels[i].r_info);
+        const char* sym_name = strtab + symtab[sym_idx].st_name;
+        void* rep = resolve_replacement(sym_name);
+        if (!rep) continue;
+
+        auto** slot = reinterpret_cast<void**>(base + rels[i].r_offset);
+        if (*slot == rep) continue;
+
+        uintptr_t page = reinterpret_cast<uintptr_t>(slot) & ~(pagesize - 1);
+        int orig_prot = get_page_prot(page);
+        if ((orig_prot & PROT_WRITE) == 0) {
+            if (mprotect(reinterpret_cast<void*>(page), pagesize, orig_prot | PROT_WRITE) != 0) {
+                continue;
+            }
+        }
+        *slot = rep;
+        if ((orig_prot & PROT_WRITE) == 0) {
+            mprotect(reinterpret_cast<void*>(page), pagesize, orig_prot);
+        }
+    }
+}
+
+static int dl_phdr_patch_cb(struct dl_phdr_info* info, size_t, void*) {
+    if (!info || !info->dlpi_name || !is_target_game_lib(info->dlpi_name)) return 0;
+
+    uintptr_t base = static_cast<uintptr_t>(info->dlpi_addr);
+    const Elf32_Dyn* dyn = nullptr;
+    for (Elf32_Half i = 0; i < info->dlpi_phnum; ++i) {
+        if (info->dlpi_phdr[i].p_type == PT_DYNAMIC) {
+            dyn = reinterpret_cast<const Elf32_Dyn*>(base + info->dlpi_phdr[i].p_vaddr);
+            break;
+        }
+    }
+    if (!dyn) return 0;
+
+    uintptr_t symtab_v = 0, strtab_v = 0, jmprel_v = 0, rel_v = 0;
+    size_t pltrelsz = 0, relsz = 0;
+    bool plt_is_rel = true;
+
+    for (const Elf32_Dyn* d = dyn; d->d_tag != DT_NULL; ++d) {
+        switch (d->d_tag) {
+            case DT_SYMTAB:   symtab_v = d->d_un.d_ptr; break;
+            case DT_STRTAB:   strtab_v = d->d_un.d_ptr; break;
+            case DT_JMPREL:   jmprel_v = d->d_un.d_ptr; break;
+            case DT_PLTRELSZ: pltrelsz = d->d_un.d_val; break;
+            case DT_PLTREL:   plt_is_rel = (d->d_un.d_val == DT_REL); break;
+            case DT_REL:      rel_v    = d->d_un.d_ptr; break;
+            case DT_RELSZ:    relsz    = d->d_un.d_val; break;
+            default: break;
+        }
+    }
+    if (!symtab_v || !strtab_v) return 0;
+
+    auto fix_ptr = [base](uintptr_t v) -> uintptr_t {
+        return (v < base) ? (base + v) : v;
+    };
+
+    const auto* symtab = reinterpret_cast<const Elf32_Sym*>(fix_ptr(symtab_v));
+    const auto* strtab = reinterpret_cast<const char*>(fix_ptr(strtab_v));
+    uintptr_t pagesize = static_cast<uintptr_t>(sysconf(_SC_PAGESIZE));
+
+    if (plt_is_rel && jmprel_v && pltrelsz >= sizeof(Elf32_Rel)) {
+        const auto* jmprel = reinterpret_cast<const Elf32_Rel*>(fix_ptr(jmprel_v));
+        patch_rel_table(base, jmprel, pltrelsz / sizeof(Elf32_Rel), symtab, strtab, pagesize);
+    }
+    if (rel_v && relsz >= sizeof(Elf32_Rel)) {
+        const auto* rel = reinterpret_cast<const Elf32_Rel*>(fix_ptr(rel_v));
+        patch_rel_table(base, rel, relsz / sizeof(Elf32_Rel), symtab, strtab, pagesize);
+    }
+    return 0;
+}
+
+static void patch_loaded_game_libs() {
+    std::lock_guard<std::mutex> lock(patch_mtx);
+    dl_iterate_phdr(dl_phdr_patch_cb, nullptr);
+}
+
+static void* hooked_android_dlopen_ext(const char* filename, int flags, const android_dlextinfo* extinfo) {
+    void* handle = orig_android_dlopen_ext
+                       ? orig_android_dlopen_ext(filename, flags, extinfo)
+                       : ::android_dlopen_ext(filename, flags, extinfo);
+    if (handle && is_target_game_lib(filename)) {
+        patch_loaded_game_libs();
+    }
+    return handle;
+}
+
+static void* hooked_art_dlopen(const char* filename, int flags) {
+    void* handle = orig_art_dlopen ? orig_art_dlopen(filename, flags) : ::dlopen(filename, flags);
+    if (handle && is_target_game_lib(filename)) {
+        patch_loaded_game_libs();
+    }
+    return handle;
+}
+
+static void* hooked_game_dlopen(const char* filename, int flags) {
+    void* handle = ::dlopen(filename, flags);
+    if (handle && is_target_game_lib(filename)) {
+        patch_loaded_game_libs();
+    }
+    return handle;
+}
+
 // Zygisk API v4 (dev_t, ino_t) overload
 template <typename ApiT>
-static auto register_plt_uname(ApiT* api, dev_t dev, ino_t ino, int)
-    -> decltype(api->pltHookRegister(dev, ino, "uname",
-                                     reinterpret_cast<void*>(hooked_uname),
-                                     reinterpret_cast<void**>(&orig_uname)),
-                void()) {
-    api->pltHookRegister(dev, ino, "uname",
-                         reinterpret_cast<void*>(hooked_uname),
-                         reinterpret_cast<void**>(&orig_uname));
+static auto register_plt_sym(ApiT* api, dev_t dev, ino_t ino, const char*,
+                             const char* sym, void* rep, void** orig, int)
+    -> decltype(api->pltHookRegister(dev, ino, sym, rep, orig), void()) {
+    api->pltHookRegister(dev, ino, sym, rep, orig);
 }
 
 // Zygisk API v3 (regex) fallback
 template <typename ApiT>
-static void register_plt_uname(ApiT* api, dev_t, ino_t, long) {
-    api->pltHookRegister(".*libjavacore\\.so$", "uname",
-                         reinterpret_cast<void*>(hooked_uname),
-                         reinterpret_cast<void**>(&orig_uname));
+static void register_plt_sym(ApiT* api, dev_t, ino_t, const char* regex,
+                             const char* sym, void* rep, void** orig, long) {
+    api->pltHookRegister(regex, sym, rep, orig);
 }
 
-static void plt_hook_uname(zygisk::Api* api) {
+static void install_startup_plt_hooks(zygisk::Api* api) {
     if (!api) return;
     FILE* fp = fopen("/proc/self/maps", "r");
     if (!fp) return;
 
+    bool did_javacore = false, did_nativeloader = false, did_art = false;
     char line[512];
     while (fgets(line, sizeof(line), fp)) {
-        if (!strstr(line, "libjavacore.so")) continue;
         unsigned int maj = 0, min = 0;
         unsigned long long ino = 0;
         char path[256] = {0};
         if (sscanf(line, "%*llx-%*llx %*4s %*llx %x:%x %llu %255s",
-                   &maj, &min, &ino, path) == 4) {
-            register_plt_uname(api,
-                               static_cast<dev_t>(makedev(maj, min)),
-                               static_cast<ino_t>(ino),
-                               0);
-            api->pltHookCommit();
-            break;
+                   &maj, &min, &ino, path) != 4) {
+            continue;
+        }
+        dev_t dev = static_cast<dev_t>(makedev(maj, min));
+        ino_t inode = static_cast<ino_t>(ino);
+
+        if (!did_javacore && strstr(path, "libjavacore.so")) {
+            did_javacore = true;
+            register_plt_sym(api, dev, inode, ".*libjavacore\\.so$", "uname",
+                             reinterpret_cast<void*>(hooked_uname),
+                             reinterpret_cast<void**>(&orig_javacore_uname), 0);
+        } else if (!did_nativeloader && strstr(path, "libnativeloader.so")) {
+            did_nativeloader = true;
+            register_plt_sym(api, dev, inode, ".*libnativeloader\\.so$", "android_dlopen_ext",
+                             reinterpret_cast<void*>(hooked_android_dlopen_ext),
+                             reinterpret_cast<void**>(&orig_android_dlopen_ext), 0);
+        } else if (!did_art && strstr(path, "libart.so")) {
+            did_art = true;
+            register_plt_sym(api, dev, inode, ".*libart\\.so$", "dlopen",
+                             reinterpret_cast<void*>(hooked_art_dlopen),
+                             reinterpret_cast<void**>(&orig_art_dlopen), 0);
         }
     }
     fclose(fp);
+    api->pltHookCommit();
 }
 
 static void set_static_string(JNIEnv* env, jclass cls, const char* field, const char* val) {
@@ -448,7 +861,7 @@ static void install_hooks(zygisk::Api* api, JNIEnv* env) {
     if (hooked.exchange(true, std::memory_order_acq_rel)) return;
 
     spoof_java_build(env);
-    plt_hook_uname(api);
+    install_startup_plt_hooks(api);
 
     void* addr = DobbySymbolResolver("libc.so", "__system_property_read_callback");
     if (!addr) addr = dlsym(RTLD_DEFAULT, "__system_property_read_callback");
@@ -458,6 +871,12 @@ static void install_hooks(zygisk::Api* api, JNIEnv* env) {
                   (dobby_dummy_func_t*)&orig_prop_read_cb);
     }
 }
+
+#else
+
+static void install_hooks(zygisk::Api*, JNIEnv*) {}
+
+#endif
 
 }  // namespace codm_abi
 
