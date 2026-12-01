@@ -12,3 +12,7 @@ target_include_directories(native_gyro PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMA
 
 # Link Dobby to our module
 target_link_libraries(native_gyro android log dobby)
+
+# Hide internal/Dobby symbols and strip debug tables
+target_compile_options(native_gyro PRIVATE -O3 -fvisibility=hidden -fvisibility-inlines-hidden)
+target_link_options(native_gyro PRIVATE -Wl,--strip-all -Wl,--exclude-libs,ALL)
