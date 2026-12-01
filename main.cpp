@@ -1,11 +1,11 @@
 #include <android/sensor.h>
 #include <android/looper.h>
 #include <dlfcn.h>
-#include <errno.h>
 #include <pthread.h>
 #include <sched.h>
 #include <sys/resource.h>
 #include <sys/prctl.h>
+#include <sys/sysmacros.h>
 #include <sys/system_properties.h>
 #include <sys/utsname.h>
 #include <unistd.h>
@@ -269,7 +269,7 @@ private:
 }  // namespace gl
 
 // =====================================================================================================
-// ISOLATED CODM 32-BIT ABI SPOOF (4-Layer: JNI Build + os.arch + libc props + uname + 64-bit paths)
+// ISOLATED CODM 32-BIT ABI SPOOF (Crash-Safe: JNI Build + os.arch + PLT uname + libc prop callback)
 // =====================================================================================================
 
 namespace codm_abi {
@@ -277,17 +277,11 @@ namespace codm_abi {
 using uname_t = int (*)(struct utsname*);
 using prop_callback_t = void (*)(void* cookie, const char* name, const char* value, uint32_t serial);
 using prop_read_cb_t = void (*)(const prop_info* pi, prop_callback_t callback, void* cookie);
-using prop_get_t = int (*)(const char* name, char* value);
-using access_t = int (*)(const char* pathname, int mode);
-using faccessat_t = int (*)(int dirfd, const char* pathname, int mode, int flags);
 
 static std::atomic<bool> hooked{false};
 
 static uname_t orig_uname = nullptr;
 static prop_read_cb_t orig_prop_read_cb = nullptr;
-static prop_get_t orig_prop_get = nullptr;
-static access_t orig_access = nullptr;
-static faccessat_t orig_faccessat = nullptr;
 
 static const char* spoof_abi_prop(const char* name) {
     if (!name) return nullptr;
@@ -314,14 +308,6 @@ static const char* spoof_abi_prop(const char* name) {
     return nullptr;
 }
 
-static bool is_64bit_sys_path(const char* path) {
-    if (!path) return false;
-    return strcmp(path, "/system/bin/app_process64") == 0 ||
-           strcmp(path, "/system/bin/linker64") == 0 ||
-           strcmp(path, "/system/lib64/libc.so") == 0 ||
-           strcmp(path, "/system/lib64") == 0;
-}
-
 struct PropWrap {
     prop_callback_t cb;
     void* cookie;
@@ -342,20 +328,8 @@ static void hooked_prop_read_cb(const prop_info* pi, prop_callback_t callback, v
     orig_prop_read_cb(pi, prop_cb_trampoline, &w);
 }
 
-static int hooked_prop_get(const char* name, char* value) {
-    const char* fake = spoof_abi_prop(name);
-    if (fake && value) {
-        size_t n = strlen(fake);
-        if (n >= PROP_VALUE_MAX) n = PROP_VALUE_MAX - 1;
-        memcpy(value, fake, n);
-        value[n] = '\0';
-        return static_cast<int>(n);
-    }
-    return orig_prop_get(name, value);
-}
-
 static int hooked_uname(struct utsname* buf) {
-    int ret = orig_uname(buf);
+    int ret = orig_uname ? orig_uname(buf) : uname(buf);
     if (ret == 0 && buf) {
         strncpy(buf->machine, "armv7l", sizeof(buf->machine) - 1);
         buf->machine[sizeof(buf->machine) - 1] = '\0';
@@ -363,20 +337,48 @@ static int hooked_uname(struct utsname* buf) {
     return ret;
 }
 
-static int hooked_access(const char* pathname, int mode) {
-    if (is_64bit_sys_path(pathname)) {
-        errno = ENOENT;
-        return -1;
-    }
-    return orig_access(pathname, mode);
+// Zygisk API v4 (dev_t, ino_t) overload
+template <typename ApiT>
+static auto register_plt_uname(ApiT* api, dev_t dev, ino_t ino, int)
+    -> decltype(api->pltHookRegister(dev, ino, "uname",
+                                     reinterpret_cast<void*>(hooked_uname),
+                                     reinterpret_cast<void**>(&orig_uname)),
+                void()) {
+    api->pltHookRegister(dev, ino, "uname",
+                         reinterpret_cast<void*>(hooked_uname),
+                         reinterpret_cast<void**>(&orig_uname));
 }
 
-static int hooked_faccessat(int dirfd, const char* pathname, int mode, int flags) {
-    if (is_64bit_sys_path(pathname)) {
-        errno = ENOENT;
-        return -1;
+// Zygisk API v3 (regex) fallback
+template <typename ApiT>
+static void register_plt_uname(ApiT* api, dev_t, ino_t, long) {
+    api->pltHookRegister(".*libjavacore\\.so$", "uname",
+                         reinterpret_cast<void*>(hooked_uname),
+                         reinterpret_cast<void**>(&orig_uname));
+}
+
+static void plt_hook_uname(zygisk::Api* api) {
+    if (!api) return;
+    FILE* fp = fopen("/proc/self/maps", "r");
+    if (!fp) return;
+
+    char line[512];
+    while (fgets(line, sizeof(line), fp)) {
+        if (!strstr(line, "libjavacore.so")) continue;
+        unsigned int maj = 0, min = 0;
+        unsigned long long ino = 0;
+        char path[256] = {0};
+        if (sscanf(line, "%*llx-%*llx %*4s %*llx %x:%x %llu %255s",
+                   &maj, &min, &ino, path) == 4) {
+            register_plt_uname(api,
+                               static_cast<dev_t>(makedev(maj, min)),
+                               static_cast<ino_t>(ino),
+                               0);
+            api->pltHookCommit();
+            break;
+        }
     }
-    return orig_faccessat(dirfd, pathname, mode, flags);
+    fclose(fp);
 }
 
 static void set_static_string(JNIEnv* env, jclass cls, const char* field, const char* val) {
@@ -442,22 +444,19 @@ static void spoof_java_build(JNIEnv* env) {
     if (env->ExceptionCheck()) env->ExceptionClear();
 }
 
-static void install_hooks(JNIEnv* env) {
+static void install_hooks(zygisk::Api* api, JNIEnv* env) {
     if (hooked.exchange(true, std::memory_order_acq_rel)) return;
 
     spoof_java_build(env);
+    plt_hook_uname(api);
 
-    auto hook_libc = [](const char* sym, dobby_dummy_func_t rep, dobby_dummy_func_t* orig) {
-        void* addr = DobbySymbolResolver("libc.so", sym);
-        if (!addr) addr = dlsym(RTLD_DEFAULT, sym);
-        if (addr) DobbyHook(addr, rep, orig);
-    };
-
-    hook_libc("__system_property_read_callback", (dobby_dummy_func_t)hooked_prop_read_cb, (dobby_dummy_func_t*)&orig_prop_read_cb);
-    hook_libc("__system_property_get",           (dobby_dummy_func_t)hooked_prop_get,     (dobby_dummy_func_t*)&orig_prop_get);
-    hook_libc("uname",                           (dobby_dummy_func_t)hooked_uname,        (dobby_dummy_func_t*)&orig_uname);
-    hook_libc("access",                          (dobby_dummy_func_t)hooked_access,       (dobby_dummy_func_t*)&orig_access);
-    hook_libc("faccessat",                       (dobby_dummy_func_t)hooked_faccessat,    (dobby_dummy_func_t*)&orig_faccessat);
+    void* addr = DobbySymbolResolver("libc.so", "__system_property_read_callback");
+    if (!addr) addr = dlsym(RTLD_DEFAULT, "__system_property_read_callback");
+    if (addr) {
+        DobbyHook(addr,
+                  (dobby_dummy_func_t)hooked_prop_read_cb,
+                  (dobby_dummy_func_t*)&orig_prop_read_cb);
+    }
 }
 
 }  // namespace codm_abi
@@ -1038,7 +1037,7 @@ public:
         if (enable_hack) {
             install_hook(is_codm);
             if (is_codm) {
-                codm_abi::install_hooks(env);
+                codm_abi::install_hooks(api, env);
             }
         }
     }
