@@ -8,8 +8,10 @@
 #include <link.h>
 #include <pthread.h>
 #include <sched.h>
-#include <stdarg.h>
+#include <stddef.h>
 #include <sys/mman.h>
+#include <sys/mount.h>
+#include <sys/personality.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
@@ -17,6 +19,8 @@
 #include <sys/sysmacros.h>
 #include <sys/system_properties.h>
 #include <sys/utsname.h>
+#include <sys/wait.h>
+#include <sys/xattr.h>
 #include <unistd.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -24,6 +28,7 @@
 #include <math.h>
 #include <atomic>
 #include <mutex>
+#include <vector>
 #include "dobby.h"
 #include "zygisk.hpp"
 
@@ -278,15 +283,15 @@ private:
 }  // namespace gl
 
 // =====================================================================================================
-// ISOLATED CODM 32-BIT ABI SPOOF (Active ONLY in armeabi-v7a.so; Zero libc syscall stub inline hooks)
+// ISOLATED CODM 32-BIT ABI SPOOF (VFS Mount-NS + COW /dev/__properties__ + PER_LINUX32; Clean libanogs/libc)
 // =====================================================================================================
 
 namespace codm_abi {
 
 #if defined(__arm__)
 
-#ifndef MFD_CLOEXEC
-#define MFD_CLOEXEC 0x0001U
+#ifndef PER_LINUX32
+#define PER_LINUX32 0x0008
 #endif
 #ifndef R_ARM_GLOB_DAT
 #define R_ARM_GLOB_DAT 21
@@ -295,202 +300,459 @@ namespace codm_abi {
 #define R_ARM_JUMP_SLOT 22
 #endif
 
+static constexpr size_t kMaxPatches = 24;
+
+struct RawPropInfo {
+    uint32_t serial;
+    char value[PROP_VALUE_MAX];
+    char name[1];
+};
+static_assert(offsetof(RawPropInfo, name) == 96, "Unexpected Bionic prop_info layout");
+
+struct PropPatch {
+    char path[160];
+    uint32_t file_off;
+    char name[64];
+    char value[PROP_VALUE_MAX];
+};
+
+struct CompanionReq {
+    pid_t pid;
+    uint32_t count;
+    PropPatch patches[kMaxPatches];
+};
+
+struct PropVma {
+    uintptr_t start;
+    uintptr_t end;
+    uint64_t file_off;
+    char path[160];
+};
+
+struct TargetProp {
+    const char* name;
+    const char* value;
+};
+
+static constexpr TargetProp kTargetProps[] = {
+    {"ro.product.cpu.abilist64",             ""},
+    {"ro.system.product.cpu.abilist64",      ""},
+    {"ro.vendor.product.cpu.abilist64",      ""},
+    {"ro.odm.product.cpu.abilist64",         ""},
+    {"ro.product.cpu.abilist",               "armeabi-v7a,armeabi"},
+    {"ro.system.product.cpu.abilist",        "armeabi-v7a,armeabi"},
+    {"ro.vendor.product.cpu.abilist",        "armeabi-v7a,armeabi"},
+    {"ro.odm.product.cpu.abilist",           "armeabi-v7a,armeabi"},
+    {"ro.product.cpu.abi",                   "armeabi-v7a"},
+    {"ro.system.product.cpu.abi",            "armeabi-v7a"},
+    {"ro.vendor.product.cpu.abi",            "armeabi-v7a"},
+    {"ro.odm.product.cpu.abi",               "armeabi-v7a"},
+    {"ro.product.cpu.abi2",                  "armeabi"},
+    {"ro.zygote",                            "zygote32"},
+    {"dalvik.vm.isa.arm64.features",         ""},
+    {"dalvik.vm.isa.arm64.variant",          ""},
+    {"ro.dalvik.vm.isa.arm64",               ""},
+    {"init.svc.zygote_secondary",            ""},
+    {"init.svc_debug_pid.zygote_secondary",  ""},
+    {"ro.boottime.zygote_secondary",         ""},
+};
+
+static constexpr const char kFakeCpuInfo[] =
+    "processor\t: 0\n"
+    "model name\t: ARMv7 Processor rev 4 (v7l)\n"
+    "BogoMIPS\t: 26.00\n"
+    "Features\t: half thumb fastmult vfp edsp neon vfpv3 tls vfpv4 idiva idivt vfpd32 lpae evtstrm aes pmull sha1 sha2 crc32\n"
+    "CPU implementer\t: 0x41\n"
+    "CPU architecture: 7\n"
+    "CPU variant\t: 0x1\n"
+    "CPU part\t: 0xd05\n"
+    "CPU revision\t: 0\n\n"
+    "processor\t: 1\n"
+    "model name\t: ARMv7 Processor rev 4 (v7l)\n"
+    "BogoMIPS\t: 26.00\n"
+    "Features\t: half thumb fastmult vfp edsp neon vfpv3 tls vfpv4 idiva idivt vfpd32 lpae evtstrm aes pmull sha1 sha2 crc32\n"
+    "CPU implementer\t: 0x41\n"
+    "CPU architecture: 7\n"
+    "CPU variant\t: 0x1\n"
+    "CPU part\t: 0xd05\n"
+    "CPU revision\t: 0\n\n"
+    "processor\t: 2\n"
+    "model name\t: ARMv7 Processor rev 4 (v7l)\n"
+    "BogoMIPS\t: 26.00\n"
+    "Features\t: half thumb fastmult vfp edsp neon vfpv3 tls vfpv4 idiva idivt vfpd32 lpae evtstrm aes pmull sha1 sha2 crc32\n"
+    "CPU implementer\t: 0x41\n"
+    "CPU architecture: 7\n"
+    "CPU variant\t: 0x1\n"
+    "CPU part\t: 0xd05\n"
+    "CPU revision\t: 0\n\n"
+    "processor\t: 3\n"
+    "model name\t: ARMv7 Processor rev 4 (v7l)\n"
+    "BogoMIPS\t: 26.00\n"
+    "Features\t: half thumb fastmult vfp edsp neon vfpv3 tls vfpv4 idiva idivt vfpd32 lpae evtstrm aes pmull sha1 sha2 crc32\n"
+    "CPU implementer\t: 0x41\n"
+    "CPU architecture: 7\n"
+    "CPU variant\t: 0x1\n"
+    "CPU part\t: 0xd05\n"
+    "CPU revision\t: 0\n\n"
+    "processor\t: 4\n"
+    "model name\t: ARMv7 Processor rev 4 (v7l)\n"
+    "BogoMIPS\t: 26.00\n"
+    "Features\t: half thumb fastmult vfp edsp neon vfpv3 tls vfpv4 idiva idivt vfpd32 lpae evtstrm aes pmull sha1 sha2 crc32\n"
+    "CPU implementer\t: 0x41\n"
+    "CPU architecture: 7\n"
+    "CPU variant\t: 0x1\n"
+    "CPU part\t: 0xd05\n"
+    "CPU revision\t: 0\n\n"
+    "processor\t: 5\n"
+    "model name\t: ARMv7 Processor rev 4 (v7l)\n"
+    "BogoMIPS\t: 26.00\n"
+    "Features\t: half thumb fastmult vfp edsp neon vfpv3 tls vfpv4 idiva idivt vfpd32 lpae evtstrm aes pmull sha1 sha2 crc32\n"
+    "CPU implementer\t: 0x41\n"
+    "CPU architecture: 7\n"
+    "CPU variant\t: 0x1\n"
+    "CPU part\t: 0xd05\n"
+    "CPU revision\t: 0\n\n"
+    "processor\t: 6\n"
+    "model name\t: ARMv7 Processor rev 4 (v7l)\n"
+    "BogoMIPS\t: 26.00\n"
+    "Features\t: half thumb fastmult vfp edsp neon vfpv3 tls vfpv4 idiva idivt vfpd32 lpae evtstrm aes pmull sha1 sha2 crc32\n"
+    "CPU implementer\t: 0x41\n"
+    "CPU architecture: 7\n"
+    "CPU variant\t: 0x1\n"
+    "CPU part\t: 0xd05\n"
+    "CPU revision\t: 0\n\n"
+    "processor\t: 7\n"
+    "model name\t: ARMv7 Processor rev 4 (v7l)\n"
+    "BogoMIPS\t: 26.00\n"
+    "Features\t: half thumb fastmult vfp edsp neon vfpv3 tls vfpv4 idiva idivt vfpd32 lpae evtstrm aes pmull sha1 sha2 crc32\n"
+    "CPU implementer\t: 0x41\n"
+    "CPU architecture: 7\n"
+    "CPU variant\t: 0x1\n"
+    "CPU part\t: 0xd05\n"
+    "CPU revision\t: 0\n\n"
+    "Hardware\t: MT6835\n";
+
+static bool read_exact(int fd, void* buf, size_t len) {
+    auto* p = static_cast<uint8_t*>(buf);
+    while (len > 0) {
+        ssize_t n = read(fd, p, len);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (n == 0) return false;
+        p += n;
+        len -= static_cast<size_t>(n);
+    }
+    return true;
+}
+
+static bool write_exact(int fd, const void* buf, size_t len) {
+    const auto* p = static_cast<const uint8_t*>(buf);
+    while (len > 0) {
+        ssize_t n = write(fd, p, len);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        p += n;
+        len -= static_cast<size_t>(n);
+    }
+    return true;
+}
+
+static bool patch_prop_at(void* base, size_t region_len, uint32_t off,
+                          const char* expected_name, const char* fake_val) {
+    if (!base || !expected_name || !fake_val) return false;
+    size_t name_len = strlen(expected_name);
+    if (static_cast<size_t>(off) + 96 + name_len + 1 > region_len) return false;
+
+    auto* pi = reinterpret_cast<RawPropInfo*>(static_cast<uint8_t*>(base) + off);
+    if (strcmp(pi->name, expected_name) != 0) return false;
+
+    uint32_t old_serial = __atomic_load_n(&pi->serial, __ATOMIC_RELAXED);
+    if ((old_serial & (1u << 16)) != 0) return false;  // Skip long properties
+
+    size_t new_len = strlen(fake_val);
+    if (new_len >= PROP_VALUE_MAX) new_len = PROP_VALUE_MAX - 1;
+    memcpy(pi->value, fake_val, new_len);
+    memset(pi->value + new_len, 0, PROP_VALUE_MAX - new_len);
+
+    uint32_t new_serial = (static_cast<uint32_t>(new_len) << 24) | ((old_serial + 2u) & 0x00FFFFFEu);
+    __atomic_store_n(&pi->serial, new_serial, __ATOMIC_RELEASE);
+    return true;
+}
+
+// =====================================================================================================
+// Companion (Runs as root in daemon context; forks before setns so daemon namespace stays untouched)
+// =====================================================================================================
+
+static void companion_apply_mounts(const CompanionReq& req) {
+    if (req.pid <= 1) return;
+
+    char ns_path[64];
+    snprintf(ns_path, sizeof(ns_path), "/proc/%d/ns/mnt", req.pid);
+    int ns_fd = open(ns_path, O_RDONLY);
+    if (ns_fd < 0) return;
+
+    if (setns(ns_fd, CLONE_NEWNS) != 0) {
+        close(ns_fd);
+        return;
+    }
+    close(ns_fd);
+
+    char stage[64];
+    snprintf(stage, sizeof(stage), "/dev/.vg_%d", req.pid);
+    mkdir(stage, 0755);
+    if (mount("tmpfs", stage, "tmpfs", MS_NOSUID | MS_NODEV, "mode=0755,size=8m") != 0) {
+        rmdir(stage);
+        return;
+    }
+
+    static constexpr const char kSysFileCtx[] = "u:object_r:system_file:s0";
+
+    // 1. Bind-mount fake 32-bit ARMv7 /proc/cpuinfo
+    {
+        char cpu_dst[96];
+        snprintf(cpu_dst, sizeof(cpu_dst), "%s/cpuinfo", stage);
+        int fd = open(cpu_dst, O_CREAT | O_WRONLY | O_TRUNC, 0444);
+        if (fd >= 0) {
+            bool ok = write_exact(fd, kFakeCpuInfo, sizeof(kFakeCpuInfo) - 1);
+            close(fd);
+            if (ok) {
+                chmod(cpu_dst, 0444);
+                lsetxattr(cpu_dst, "security.selinux", kSysFileCtx, sizeof(kSysFileCtx), 0);
+                mount(cpu_dst, "/proc/cpuinfo", nullptr, MS_BIND, nullptr);
+                mount(nullptr, "/proc/cpuinfo", nullptr, MS_BIND | MS_REMOUNT | MS_RDONLY, nullptr);
+            }
+        }
+    }
+
+    // 2. Copy, patch, relabel, and bind-mount each targeted /dev/__properties__/* file
+    std::vector<std::string_view> seen_paths;
+    uint32_t count = req.count > kMaxPatches ? kMaxPatches : req.count;
+    for (uint32_t i = 0; i < count; ++i) {
+        const char* src = req.patches[i].path;
+        if (!src[0]) continue;
+
+        bool already = false;
+        for (uint32_t j = 0; j < i; ++j) {
+            if (strcmp(req.patches[j].path, src) == 0) { already = true; break; }
+        }
+        if (already) continue;
+
+        struct stat st{};
+        if (stat(src, &st) != 0 || st.st_size <= 0 || st.st_size > 4 * 1024 * 1024) continue;
+
+        int sfd = open(src, O_RDONLY);
+        if (sfd < 0) continue;
+
+        std::vector<uint8_t> buf(static_cast<size_t>(st.st_size));
+        bool rok = read_exact(sfd, buf.data(), buf.size());
+        close(sfd);
+        if (!rok) continue;
+
+        bool patched_any = false;
+        for (uint32_t k = i; k < count; ++k) {
+            if (strcmp(req.patches[k].path, src) == 0) {
+                if (patch_prop_at(buf.data(), buf.size(), req.patches[k].file_off,
+                                  req.patches[k].name, req.patches[k].value)) {
+                    patched_any = true;
+                }
+            }
+        }
+        if (!patched_any) continue;
+
+        char dst[96];
+        snprintf(dst, sizeof(dst), "%s/prop_%u", stage, i);
+        int dfd = open(dst, O_CREAT | O_WRONLY | O_TRUNC, 0444);
+        if (dfd < 0) continue;
+        bool wok = write_exact(dfd, buf.data(), buf.size());
+        close(dfd);
+        if (!wok) continue;
+
+        chmod(dst, st.st_mode & 07777);
+        char se_ctx[256] = {0};
+        ssize_t se_len = lgetxattr(src, "security.selinux", se_ctx, sizeof(se_ctx) - 1);
+        if (se_len > 0) {
+            lsetxattr(dst, "security.selinux", se_ctx, static_cast<size_t>(se_len), 0);
+        } else {
+            lsetxattr(dst, "security.selinux", kSysFileCtx, sizeof(kSysFileCtx), 0);
+        }
+
+        mount(dst, src, nullptr, MS_BIND, nullptr);
+        mount(nullptr, src, nullptr, MS_BIND | MS_REMOUNT | MS_RDONLY, nullptr);
+    }
+
+    // 3. Hide 64-bit library directories behind empty read-only tmpfs mounts
+    static constexpr const char* kLib64Dirs[] = {
+        "/system/lib64",
+        "/vendor/lib64",
+        "/system_ext/lib64",
+        "/odm/lib64",
+    };
+    for (const char* dir : kLib64Dirs) {
+        struct stat st{};
+        if (lstat(dir, &st) == 0 && S_ISDIR(st.st_mode)) {
+            if (mount("tmpfs", dir, "tmpfs", MS_NOSUID | MS_NODEV, "mode=0555,size=4k") == 0) {
+                lsetxattr(dir, "security.selinux", kSysFileCtx, sizeof(kSysFileCtx), 0);
+                mount(nullptr, dir, nullptr, MS_REMOUNT | MS_RDONLY | MS_NOSUID | MS_NODEV, nullptr);
+            }
+        }
+    }
+
+    // Detach staging tmpfs and remove temporary mountpoint from /dev
+    umount2(stage, MNT_DETACH);
+    rmdir(stage);
+}
+
+static void companion_entry(int client) {
+    CompanionReq req{};
+    uint8_t ack = 0;
+    if (read_exact(client, &req, sizeof(req))) {
+        pid_t child = fork();
+        if (child == 0) {
+            companion_apply_mounts(req);
+            _exit(0);
+        } else if (child > 0) {
+            int status = 0;
+            waitpid(child, &status, 0);
+            ack = 1;
+        }
+    }
+    write_exact(client, &ack, 1);
+}
+
+// =====================================================================================================
+// Pre-Specialize (Runs as UID 0 in CODM's forked child: isolate mount-NS + COW property remap + PER_LINUX32)
+// =====================================================================================================
+
+static bool find_prop_vma(uintptr_t addr, PropVma& out) {
+    FILE* fp = fopen("/proc/self/maps", "r");
+    if (!fp) return false;
+
+    bool found = false;
+    char line[512];
+    while (fgets(line, sizeof(line), fp)) {
+        unsigned long long start = 0, end = 0, foff = 0;
+        char perms[8] = {0};
+        char path[256] = {0};
+        if (sscanf(line, "%llx-%llx %4s %llx %*x:%*x %*u %255s",
+                   &start, &end, perms, &foff, path) == 5) {
+            if (addr >= static_cast<uintptr_t>(start) && addr < static_cast<uintptr_t>(end)) {
+                if (strncmp(path, "/dev/__properties__/", 20) == 0) {
+                    out.start = static_cast<uintptr_t>(start);
+                    out.end = static_cast<uintptr_t>(end);
+                    out.file_off = foff;
+                    strncpy(out.path, path, sizeof(out.path) - 1);
+                    out.path[sizeof(out.path) - 1] = '\0';
+                    found = true;
+                }
+                break;
+            }
+        }
+    }
+    fclose(fp);
+    return found;
+}
+
+static void prepare_pre_specialize(zygisk::Api* api) {
+    // 1. Resolve target properties so Bionic maps their backing /dev/__properties__/* files
+    CompanionReq req{};
+    req.pid = getpid();
+    req.count = 0;
+
+    std::vector<PropVma> vmas;
+    for (const auto& tp : kTargetProps) {
+        if (req.count >= kMaxPatches) break;
+        const prop_info* pi = __system_property_find(tp.name);
+        if (!pi) continue;
+
+        const auto* raw = reinterpret_cast<const RawPropInfo*>(pi);
+        if (strcmp(raw->name, tp.name) != 0) continue;
+
+        PropVma vma{};
+        if (!find_prop_vma(reinterpret_cast<uintptr_t>(pi), vma)) continue;
+
+        PropPatch& p = req.patches[req.count++];
+        strncpy(p.path, vma.path, sizeof(p.path) - 1);
+        p.path[sizeof(p.path) - 1] = '\0';
+        p.file_off = static_cast<uint32_t>((reinterpret_cast<uintptr_t>(pi) - vma.start) + vma.file_off);
+        strncpy(p.name, tp.name, sizeof(p.name) - 1);
+        p.name[sizeof(p.name) - 1] = '\0';
+        strncpy(p.value, tp.value, sizeof(p.value) - 1);
+        p.value[sizeof(p.value) - 1] = '\0';
+
+        bool seen = false;
+        for (const auto& existing : vmas) {
+            if (existing.start == vma.start) { seen = true; break; }
+        }
+        if (!seen) vmas.push_back(vma);
+    }
+
+    // 2. Create private mount namespace for CODM and let root companion apply VFS mounts
+    if (unshare(CLONE_NEWNS) == 0) {
+        mount(nullptr, "/", nullptr, MS_REC | MS_SLAVE, nullptr);
+        if (api) {
+            int cfd = api->connectCompanion();
+            if (cfd >= 0) {
+                uint8_t ack = 0;
+                if (write_exact(cfd, &req, sizeof(req))) {
+                    read_exact(cfd, &ack, 1);
+                }
+                close(cfd);
+            }
+        }
+    }
+
+    // 3. Remap already-mapped /dev/__properties__ VMAs privately (COW) and ensure all target props are patched
+    for (const auto& vma : vmas) {
+        size_t len = vma.end - vma.start;
+        if (len == 0) continue;
+
+        int fd = open(vma.path, O_RDONLY);
+        if (fd < 0) continue;
+
+        void* mapped = mmap(reinterpret_cast<void*>(vma.start), len,
+                            PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED,
+                            fd, static_cast<off_t>(vma.file_off));
+        close(fd);
+        if (mapped == MAP_FAILED) continue;
+
+        for (uint32_t i = 0; i < req.count; ++i) {
+            const PropPatch& p = req.patches[i];
+            if (strcmp(p.path, vma.path) != 0) continue;
+            if (p.file_off < vma.file_off) continue;
+            uint32_t rel_off = static_cast<uint32_t>(p.file_off - vma.file_off);
+            patch_prop_at(mapped, len, rel_off, p.name, p.value);
+        }
+        mprotect(mapped, len, PROT_READ);
+    }
+
+    // 4. Switch kernel uname() execution personality to 32-bit for raw syscalls
+    personality(PER_LINUX32);
+}
+
+// =====================================================================================================
+// Post-Specialize (JNI Build + os.arch + Clean Unity/GCloud-only GOT hooks; libanogs.so untouched)
+// =====================================================================================================
+
 using uname_t = int (*)(struct utsname*);
-using prop_callback_t = void (*)(void* cookie, const char* name, const char* value, uint32_t serial);
-using prop_read_cb_t = void (*)(const prop_info* pi, prop_callback_t callback, void* cookie);
 using android_dlopen_ext_t = void* (*)(const char*, int, const android_dlextinfo*);
 using dlopen_t = void* (*)(const char*, int);
 
-static std::atomic<bool> hooked{false};
+static std::atomic<bool> post_hooked{false};
 static std::mutex patch_mtx;
 
 static uname_t orig_javacore_uname = nullptr;
-static prop_read_cb_t orig_prop_read_cb = nullptr;
 static android_dlopen_ext_t orig_android_dlopen_ext = nullptr;
 static dlopen_t orig_art_dlopen = nullptr;
 
-static bool ends_with(const char* s, const char* suffix) {
-    if (!s || !suffix) return false;
-    size_t slen = strlen(s);
-    size_t suflen = strlen(suffix);
-    return slen >= suflen && strcmp(s + slen - suflen, suffix) == 0;
-}
-
-static bool starts_with(const char* s, const char* prefix) {
-    if (!s || !prefix) return false;
-    return strncmp(s, prefix, strlen(prefix)) == 0;
-}
-
-static const char* spoof_abi_prop(const char* name) {
-    if (!name) return nullptr;
-    if (ends_with(name, ".cpu.abilist64") ||
-        starts_with(name, "dalvik.vm.isa.arm64") ||
-        starts_with(name, "ro.dalvik.vm.isa.arm64") ||
-        strstr(name, "zygote_secondary") != nullptr) {
-        return "";
-    }
-    if (ends_with(name, ".cpu.abilist") || ends_with(name, ".cpu.abilist32")) {
-        return "armeabi-v7a,armeabi";
-    }
-    if (ends_with(name, ".cpu.abi")) {
-        return "armeabi-v7a";
-    }
-    if (ends_with(name, ".cpu.abi2")) {
-        return "armeabi";
-    }
-    if (strcmp(name, "ro.zygote") == 0) {
-        return "zygote32";
-    }
-    return nullptr;
-}
-
-static bool is_64bit_sys_path(const char* path) {
+static bool is_64bit_bin_path(const char* path) {
     if (!path) return false;
     return strcmp(path, "/system/bin/app_process64") == 0 ||
            strcmp(path, "/system/bin/linker64") == 0 ||
-           strcmp(path, "/apex/com.android.runtime/bin/linker64") == 0 ||
-           strcmp(path, "/system/lib64") == 0 ||
-           starts_with(path, "/system/lib64/") ||
-           strcmp(path, "/vendor/lib64") == 0 ||
-           starts_with(path, "/vendor/lib64/") ||
-           strcmp(path, "/system_ext/lib64") == 0 ||
-           starts_with(path, "/system_ext/lib64/") ||
-           strcmp(path, "/odm/lib64") == 0 ||
-           starts_with(path, "/odm/lib64/");
-}
-
-static bool is_cpuinfo_path(const char* path) {
-    return path != nullptr && strcmp(path, "/proc/cpuinfo") == 0;
-}
-
-static int make_fake_cpuinfo_fd() {
-    static constexpr const char kFakeCpuInfo[] =
-        "processor\t: 0\n"
-        "model name\t: ARMv7 Processor rev 4 (v7l)\n"
-        "BogoMIPS\t: 26.00\n"
-        "Features\t: half thumb fastmult vfp edsp neon vfpv3 tls vfpv4 idiva idivt vfpd32 lpae evtstrm aes pmull sha1 sha2 crc32\n"
-        "CPU implementer\t: 0x41\n"
-        "CPU architecture: 7\n"
-        "CPU variant\t: 0x1\n"
-        "CPU part\t: 0xd05\n"
-        "CPU revision\t: 0\n\n"
-        "processor\t: 1\n"
-        "model name\t: ARMv7 Processor rev 4 (v7l)\n"
-        "BogoMIPS\t: 26.00\n"
-        "Features\t: half thumb fastmult vfp edsp neon vfpv3 tls vfpv4 idiva idivt vfpd32 lpae evtstrm aes pmull sha1 sha2 crc32\n"
-        "CPU implementer\t: 0x41\n"
-        "CPU architecture: 7\n"
-        "CPU variant\t: 0x1\n"
-        "CPU part\t: 0xd05\n"
-        "CPU revision\t: 0\n\n"
-        "processor\t: 2\n"
-        "model name\t: ARMv7 Processor rev 4 (v7l)\n"
-        "BogoMIPS\t: 26.00\n"
-        "Features\t: half thumb fastmult vfp edsp neon vfpv3 tls vfpv4 idiva idivt vfpd32 lpae evtstrm aes pmull sha1 sha2 crc32\n"
-        "CPU implementer\t: 0x41\n"
-        "CPU architecture: 7\n"
-        "CPU variant\t: 0x1\n"
-        "CPU part\t: 0xd05\n"
-        "CPU revision\t: 0\n\n"
-        "processor\t: 3\n"
-        "model name\t: ARMv7 Processor rev 4 (v7l)\n"
-        "BogoMIPS\t: 26.00\n"
-        "Features\t: half thumb fastmult vfp edsp neon vfpv3 tls vfpv4 idiva idivt vfpd32 lpae evtstrm aes pmull sha1 sha2 crc32\n"
-        "CPU implementer\t: 0x41\n"
-        "CPU architecture: 7\n"
-        "CPU variant\t: 0x1\n"
-        "CPU part\t: 0xd05\n"
-        "CPU revision\t: 0\n\n"
-        "processor\t: 4\n"
-        "model name\t: ARMv7 Processor rev 4 (v7l)\n"
-        "BogoMIPS\t: 26.00\n"
-        "Features\t: half thumb fastmult vfp edsp neon vfpv3 tls vfpv4 idiva idivt vfpd32 lpae evtstrm aes pmull sha1 sha2 crc32\n"
-        "CPU implementer\t: 0x41\n"
-        "CPU architecture: 7\n"
-        "CPU variant\t: 0x1\n"
-        "CPU part\t: 0xd05\n"
-        "CPU revision\t: 0\n\n"
-        "processor\t: 5\n"
-        "model name\t: ARMv7 Processor rev 4 (v7l)\n"
-        "BogoMIPS\t: 26.00\n"
-        "Features\t: half thumb fastmult vfp edsp neon vfpv3 tls vfpv4 idiva idivt vfpd32 lpae evtstrm aes pmull sha1 sha2 crc32\n"
-        "CPU implementer\t: 0x41\n"
-        "CPU architecture: 7\n"
-        "CPU variant\t: 0x1\n"
-        "CPU part\t: 0xd05\n"
-        "CPU revision\t: 0\n\n"
-        "processor\t: 6\n"
-        "model name\t: ARMv7 Processor rev 4 (v7l)\n"
-        "BogoMIPS\t: 26.00\n"
-        "Features\t: half thumb fastmult vfp edsp neon vfpv3 tls vfpv4 idiva idivt vfpd32 lpae evtstrm aes pmull sha1 sha2 crc32\n"
-        "CPU implementer\t: 0x41\n"
-        "CPU architecture: 7\n"
-        "CPU variant\t: 0x1\n"
-        "CPU part\t: 0xd05\n"
-        "CPU revision\t: 0\n\n"
-        "processor\t: 7\n"
-        "model name\t: ARMv7 Processor rev 4 (v7l)\n"
-        "BogoMIPS\t: 26.00\n"
-        "Features\t: half thumb fastmult vfp edsp neon vfpv3 tls vfpv4 idiva idivt vfpd32 lpae evtstrm aes pmull sha1 sha2 crc32\n"
-        "CPU implementer\t: 0x41\n"
-        "CPU architecture: 7\n"
-        "CPU variant\t: 0x1\n"
-        "CPU part\t: 0xd05\n"
-        "CPU revision\t: 0\n\n"
-        "Hardware\t: MT6835\n";
-
-    int fd = static_cast<int>(syscall(SYS_memfd_create, "cpuinfo", MFD_CLOEXEC));
-    if (fd < 0) return -1;
-
-    const char* p = kFakeCpuInfo;
-    size_t rem = sizeof(kFakeCpuInfo) - 1;
-    while (rem > 0) {
-        ssize_t w = write(fd, p, rem);
-        if (w <= 0) {
-            close(fd);
-            return -1;
-        }
-        p += w;
-        rem -= static_cast<size_t>(w);
-    }
-    lseek(fd, 0, SEEK_SET);
-    return fd;
-}
-
-// --- libc prop callback hook ---
-
-struct PropWrap {
-    prop_callback_t cb;
-    void* cookie;
-};
-
-static void prop_cb_trampoline(void* cookie, const char* name, const char* value, uint32_t serial) {
-    auto* w = static_cast<PropWrap*>(cookie);
-    const char* fake = spoof_abi_prop(name);
-    w->cb(w->cookie, name, fake ? fake : value, serial);
-}
-
-static void hooked_prop_read_cb(const prop_info* pi, prop_callback_t callback, void* cookie) {
-    if (!callback) {
-        orig_prop_read_cb(pi, callback, cookie);
-        return;
-    }
-    PropWrap w{callback, cookie};
-    orig_prop_read_cb(pi, prop_cb_trampoline, &w);
-}
-
-// --- Per-library GOT replacement functions (call unhooked libc directly) ---
-
-static int hooked_prop_get(const char* name, char* value) {
-    const char* fake = spoof_abi_prop(name);
-    if (fake && value) {
-        size_t n = strlen(fake);
-        if (n >= PROP_VALUE_MAX) n = PROP_VALUE_MAX - 1;
-        memcpy(value, fake, n);
-        value[n] = '\0';
-        return static_cast<int>(n);
-    }
-    return __system_property_get(name, value);
+           strcmp(path, "/apex/com.android.runtime/bin/linker64") == 0;
 }
 
 static int hooked_uname(struct utsname* buf) {
@@ -503,7 +765,7 @@ static int hooked_uname(struct utsname* buf) {
 }
 
 static int hooked_access(const char* pathname, int mode) {
-    if (is_64bit_sys_path(pathname)) {
+    if (is_64bit_bin_path(pathname)) {
         errno = ENOENT;
         return -1;
     }
@@ -511,7 +773,7 @@ static int hooked_access(const char* pathname, int mode) {
 }
 
 static int hooked_faccessat(int dirfd, const char* pathname, int mode, int flags) {
-    if (is_64bit_sys_path(pathname)) {
+    if (is_64bit_bin_path(pathname)) {
         errno = ENOENT;
         return -1;
     }
@@ -519,7 +781,7 @@ static int hooked_faccessat(int dirfd, const char* pathname, int mode, int flags
 }
 
 static int hooked_stat(const char* pathname, struct stat* st) {
-    if (is_64bit_sys_path(pathname)) {
+    if (is_64bit_bin_path(pathname)) {
         errno = ENOENT;
         return -1;
     }
@@ -527,68 +789,20 @@ static int hooked_stat(const char* pathname, struct stat* st) {
 }
 
 static int hooked_lstat(const char* pathname, struct stat* st) {
-    if (is_64bit_sys_path(pathname)) {
+    if (is_64bit_bin_path(pathname)) {
         errno = ENOENT;
         return -1;
     }
     return ::lstat(pathname, st);
 }
 
-static int hooked_open(const char* pathname, int flags, ...) {
-    mode_t mode = 0;
-    bool has_mode = (flags & O_CREAT) != 0;
-#ifdef O_TMPFILE
-    if ((flags & O_TMPFILE) == O_TMPFILE) has_mode = true;
-#endif
-    if (has_mode) {
-        va_list ap;
-        va_start(ap, flags);
-        mode = static_cast<mode_t>(va_arg(ap, int));
-        va_end(ap);
-    }
-    if (is_64bit_sys_path(pathname)) {
-        errno = ENOENT;
-        return -1;
-    }
-    if (is_cpuinfo_path(pathname)) {
-        int fd = make_fake_cpuinfo_fd();
-        if (fd >= 0) return fd;
-    }
-    return has_mode ? ::open(pathname, flags, mode) : ::open(pathname, flags);
-}
-
-static int hooked_openat(int dirfd, const char* pathname, int flags, ...) {
-    mode_t mode = 0;
-    bool has_mode = (flags & O_CREAT) != 0;
-#ifdef O_TMPFILE
-    if ((flags & O_TMPFILE) == O_TMPFILE) has_mode = true;
-#endif
-    if (has_mode) {
-        va_list ap;
-        va_start(ap, flags);
-        mode = static_cast<mode_t>(va_arg(ap, int));
-        va_end(ap);
-    }
-    if (is_64bit_sys_path(pathname)) {
-        errno = ENOENT;
-        return -1;
-    }
-    if (is_cpuinfo_path(pathname)) {
-        int fd = make_fake_cpuinfo_fd();
-        if (fd >= 0) return fd;
-    }
-    return has_mode ? ::openat(dirfd, pathname, flags, mode) : ::openat(dirfd, pathname, flags);
-}
-
-// Forward declarations for recursive game-lib dlopen catching
 static void patch_loaded_game_libs();
 static void* hooked_game_dlopen(const char* filename, int flags);
 
+// Strictly Unity/GCloud libraries — NEVER touch libanogs.so or libanort.so
 static bool is_target_game_lib(const char* name) {
     if (!name) return false;
     return strstr(name, "libunity.so") != nullptr ||
-           strstr(name, "libanogs.so") != nullptr ||
-           strstr(name, "libanort.so") != nullptr ||
            strstr(name, "libgcloud.so") != nullptr ||
            strstr(name, "libgcloudcore.so") != nullptr ||
            strstr(name, "libtgpa.so") != nullptr;
@@ -619,15 +833,12 @@ static int get_page_prot(uintptr_t addr) {
 
 static void* resolve_replacement(const char* sym) {
     if (!sym) return nullptr;
-    if (strcmp(sym, "uname") == 0)                 return reinterpret_cast<void*>(hooked_uname);
-    if (strcmp(sym, "access") == 0)                return reinterpret_cast<void*>(hooked_access);
-    if (strcmp(sym, "faccessat") == 0)             return reinterpret_cast<void*>(hooked_faccessat);
-    if (strcmp(sym, "stat") == 0)                  return reinterpret_cast<void*>(hooked_stat);
-    if (strcmp(sym, "lstat") == 0)                 return reinterpret_cast<void*>(hooked_lstat);
-    if (strcmp(sym, "open") == 0)                  return reinterpret_cast<void*>(hooked_open);
-    if (strcmp(sym, "openat") == 0)                return reinterpret_cast<void*>(hooked_openat);
-    if (strcmp(sym, "__system_property_get") == 0) return reinterpret_cast<void*>(hooked_prop_get);
-    if (strcmp(sym, "dlopen") == 0)                return reinterpret_cast<void*>(hooked_game_dlopen);
+    if (strcmp(sym, "uname") == 0)     return reinterpret_cast<void*>(hooked_uname);
+    if (strcmp(sym, "access") == 0)    return reinterpret_cast<void*>(hooked_access);
+    if (strcmp(sym, "faccessat") == 0) return reinterpret_cast<void*>(hooked_faccessat);
+    if (strcmp(sym, "stat") == 0)      return reinterpret_cast<void*>(hooked_stat);
+    if (strcmp(sym, "lstat") == 0)     return reinterpret_cast<void*>(hooked_lstat);
+    if (strcmp(sym, "dlopen") == 0)    return reinterpret_cast<void*>(hooked_game_dlopen);
     return nullptr;
 }
 
@@ -740,7 +951,6 @@ static void* hooked_game_dlopen(const char* filename, int flags) {
     return handle;
 }
 
-// Zygisk API v4 (dev_t, ino_t) overload
 template <typename ApiT>
 static auto register_plt_sym(ApiT* api, dev_t dev, ino_t ino, const char*,
                              const char* sym, void* rep, void** orig, int)
@@ -748,7 +958,6 @@ static auto register_plt_sym(ApiT* api, dev_t dev, ino_t ino, const char*,
     api->pltHookRegister(dev, ino, sym, rep, orig);
 }
 
-// Zygisk API v3 (regex) fallback
 template <typename ApiT>
 static void register_plt_sym(ApiT* api, dev_t, ino_t, const char* regex,
                              const char* sym, void* rep, void** orig, long) {
@@ -857,24 +1066,20 @@ static void spoof_java_build(JNIEnv* env) {
     if (env->ExceptionCheck()) env->ExceptionClear();
 }
 
-static void install_hooks(zygisk::Api* api, JNIEnv* env) {
-    if (hooked.exchange(true, std::memory_order_acq_rel)) return;
-
+static void install_post_hooks(zygisk::Api* api, JNIEnv* env) {
+    if (post_hooked.exchange(true, std::memory_order_acq_rel)) return;
     spoof_java_build(env);
     install_startup_plt_hooks(api);
-
-    void* addr = DobbySymbolResolver("libc.so", "__system_property_read_callback");
-    if (!addr) addr = dlsym(RTLD_DEFAULT, "__system_property_read_callback");
-    if (addr) {
-        DobbyHook(addr,
-                  (dobby_dummy_func_t)hooked_prop_read_cb,
-                  (dobby_dummy_func_t*)&orig_prop_read_cb);
-    }
 }
 
 #else
 
-static void install_hooks(zygisk::Api*, JNIEnv*) {}
+static void companion_entry(int client) {
+    uint8_t ack = 0;
+    write(client, &ack, 1);
+}
+static void prepare_pre_specialize(zygisk::Api*) {}
+static void install_post_hooks(zygisk::Api*, JNIEnv*) {}
 
 #endif
 
@@ -1449,6 +1654,11 @@ public:
 
         if (!enable_hack) {
             api->setOption(zygisk::Option::DLCLOSE_MODULE_LIBRARY);
+            return;
+        }
+
+        if (is_codm) {
+            codm_abi::prepare_pre_specialize(api);
         }
     }
 
@@ -1456,7 +1666,7 @@ public:
         if (enable_hack) {
             install_hook(is_codm);
             if (is_codm) {
-                codm_abi::install_hooks(api, env);
+                codm_abi::install_post_hooks(api, env);
             }
         }
     }
@@ -1471,4 +1681,6 @@ private:
     bool enable_hack = false;
     bool is_codm = false;
 };
+
 REGISTER_ZYGISK_MODULE(GyroModifier)
+REGISTER_ZYGISK_COMPANION(codm_abi::companion_entry)
