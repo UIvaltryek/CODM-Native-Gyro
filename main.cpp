@@ -1,34 +1,21 @@
-#include <android/dlext.h>
 #include <android/sensor.h>
 #include <android/looper.h>
+#include <dirent.h>
 #include <dlfcn.h>
-#include <elf.h>
-#include <errno.h>
-#include <fcntl.h>
-#include <link.h>
+#include <malloc.h>
 #include <pthread.h>
 #include <sched.h>
-#include <stddef.h>
 #include <sys/mman.h>
-#include <sys/mount.h>
-#include <sys/personality.h>
-#include <sys/prctl.h>
 #include <sys/resource.h>
-#include <sys/stat.h>
-#include <sys/syscall.h>
-#include <sys/sysmacros.h>
-#include <sys/system_properties.h>
-#include <sys/utsname.h>
-#include <sys/wait.h>
-#include <sys/xattr.h>
+#include <sys/prctl.h>
 #include <unistd.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <math.h>
 #include <atomic>
 #include <mutex>
-#include <vector>
 #include "dobby.h"
 #include "zygisk.hpp"
 
@@ -283,372 +270,147 @@ private:
 }  // namespace gl
 
 // =====================================================================================================
-// ISOLATED CODM 32-BIT ABI SPOOF (VFS Mount-NS + COW /dev/__properties__ + PER_LINUX32; Clean libanogs/libc)
+// CODM PERFORMANCE OPTIMIZER (Zero inline hooks; Big/LITTLE Pinning + Load-Aware ADPF + Memory Tuning)
 // =====================================================================================================
 
-namespace codm_abi {
+namespace codm_opt {
 
-#if defined(__arm__)
-
-#ifndef PER_LINUX32
-#define PER_LINUX32 0x0008
-#endif
-#ifndef R_ARM_GLOB_DAT
-#define R_ARM_GLOB_DAT 21
-#endif
-#ifndef R_ARM_JUMP_SLOT
-#define R_ARM_JUMP_SLOT 22
+#ifndef M_DECAY_TIME
+#define M_DECAY_TIME (-100)
 #endif
 
-static constexpr size_t kMaxPatches = 24;
+static cpu_set_t g_big_mask;
+static cpu_set_t g_little_mask;
+static bool g_has_hetero_cores = false;
+static std::atomic_flag g_opt_started = ATOMIC_FLAG_INIT;
 
-struct RawPropInfo {
-    uint32_t serial;
-    char value[PROP_VALUE_MAX];
-    char name[1];
-};
-static_assert(offsetof(RawPropInfo, name) == 96, "Unexpected Bionic prop_info layout");
-
-struct PropPatch {
-    char path[160];
-    uint32_t file_off;
-    char name[64];
-    char value[PROP_VALUE_MAX];
-};
-
-struct CompanionReq {
-    pid_t pid;
-    uint32_t count;
-    PropPatch patches[kMaxPatches];
-};
-
-struct PropVma {
-    uintptr_t start;
-    uintptr_t end;
-    uint64_t file_off;
-    char path[160];
-};
-
-struct TargetProp {
-    const char* name;
-    const char* value;
-};
-
-static constexpr TargetProp kTargetProps[] = {
-    {"ro.product.cpu.abilist64",             ""},
-    {"ro.system.product.cpu.abilist64",      ""},
-    {"ro.vendor.product.cpu.abilist64",      ""},
-    {"ro.odm.product.cpu.abilist64",         ""},
-    {"ro.product.cpu.abilist",               "armeabi-v7a,armeabi"},
-    {"ro.system.product.cpu.abilist",        "armeabi-v7a,armeabi"},
-    {"ro.vendor.product.cpu.abilist",        "armeabi-v7a,armeabi"},
-    {"ro.odm.product.cpu.abilist",           "armeabi-v7a,armeabi"},
-    {"ro.product.cpu.abi",                   "armeabi-v7a"},
-    {"ro.system.product.cpu.abi",            "armeabi-v7a"},
-    {"ro.vendor.product.cpu.abi",            "armeabi-v7a"},
-    {"ro.odm.product.cpu.abi",               "armeabi-v7a"},
-    {"ro.product.cpu.abi2",                  "armeabi"},
-    {"ro.zygote",                            "zygote32"},
-    {"dalvik.vm.isa.arm64.features",         ""},
-    {"dalvik.vm.isa.arm64.variant",          ""},
-    {"ro.dalvik.vm.isa.arm64",               ""},
-    {"init.svc.zygote_secondary",            ""},
-    {"init.svc_debug_pid.zygote_secondary",  ""},
-    {"ro.boottime.zygote_secondary",         ""},
-};
-
-static constexpr const char kFakeCpuInfo[] =
-    "processor\t: 0\n"
-    "model name\t: ARMv7 Processor rev 4 (v7l)\n"
-    "BogoMIPS\t: 26.00\n"
-    "Features\t: half thumb fastmult vfp edsp neon vfpv3 tls vfpv4 idiva idivt vfpd32 lpae evtstrm aes pmull sha1 sha2 crc32\n"
-    "CPU implementer\t: 0x41\n"
-    "CPU architecture: 7\n"
-    "CPU variant\t: 0x1\n"
-    "CPU part\t: 0xd05\n"
-    "CPU revision\t: 0\n\n"
-    "processor\t: 1\n"
-    "model name\t: ARMv7 Processor rev 4 (v7l)\n"
-    "BogoMIPS\t: 26.00\n"
-    "Features\t: half thumb fastmult vfp edsp neon vfpv3 tls vfpv4 idiva idivt vfpd32 lpae evtstrm aes pmull sha1 sha2 crc32\n"
-    "CPU implementer\t: 0x41\n"
-    "CPU architecture: 7\n"
-    "CPU variant\t: 0x1\n"
-    "CPU part\t: 0xd05\n"
-    "CPU revision\t: 0\n\n"
-    "processor\t: 2\n"
-    "model name\t: ARMv7 Processor rev 4 (v7l)\n"
-    "BogoMIPS\t: 26.00\n"
-    "Features\t: half thumb fastmult vfp edsp neon vfpv3 tls vfpv4 idiva idivt vfpd32 lpae evtstrm aes pmull sha1 sha2 crc32\n"
-    "CPU implementer\t: 0x41\n"
-    "CPU architecture: 7\n"
-    "CPU variant\t: 0x1\n"
-    "CPU part\t: 0xd05\n"
-    "CPU revision\t: 0\n\n"
-    "processor\t: 3\n"
-    "model name\t: ARMv7 Processor rev 4 (v7l)\n"
-    "BogoMIPS\t: 26.00\n"
-    "Features\t: half thumb fastmult vfp edsp neon vfpv3 tls vfpv4 idiva idivt vfpd32 lpae evtstrm aes pmull sha1 sha2 crc32\n"
-    "CPU implementer\t: 0x41\n"
-    "CPU architecture: 7\n"
-    "CPU variant\t: 0x1\n"
-    "CPU part\t: 0xd05\n"
-    "CPU revision\t: 0\n\n"
-    "processor\t: 4\n"
-    "model name\t: ARMv7 Processor rev 4 (v7l)\n"
-    "BogoMIPS\t: 26.00\n"
-    "Features\t: half thumb fastmult vfp edsp neon vfpv3 tls vfpv4 idiva idivt vfpd32 lpae evtstrm aes pmull sha1 sha2 crc32\n"
-    "CPU implementer\t: 0x41\n"
-    "CPU architecture: 7\n"
-    "CPU variant\t: 0x1\n"
-    "CPU part\t: 0xd05\n"
-    "CPU revision\t: 0\n\n"
-    "processor\t: 5\n"
-    "model name\t: ARMv7 Processor rev 4 (v7l)\n"
-    "BogoMIPS\t: 26.00\n"
-    "Features\t: half thumb fastmult vfp edsp neon vfpv3 tls vfpv4 idiva idivt vfpd32 lpae evtstrm aes pmull sha1 sha2 crc32\n"
-    "CPU implementer\t: 0x41\n"
-    "CPU architecture: 7\n"
-    "CPU variant\t: 0x1\n"
-    "CPU part\t: 0xd05\n"
-    "CPU revision\t: 0\n\n"
-    "processor\t: 6\n"
-    "model name\t: ARMv7 Processor rev 4 (v7l)\n"
-    "BogoMIPS\t: 26.00\n"
-    "Features\t: half thumb fastmult vfp edsp neon vfpv3 tls vfpv4 idiva idivt vfpd32 lpae evtstrm aes pmull sha1 sha2 crc32\n"
-    "CPU implementer\t: 0x41\n"
-    "CPU architecture: 7\n"
-    "CPU variant\t: 0x1\n"
-    "CPU part\t: 0xd05\n"
-    "CPU revision\t: 0\n\n"
-    "processor\t: 7\n"
-    "model name\t: ARMv7 Processor rev 4 (v7l)\n"
-    "BogoMIPS\t: 26.00\n"
-    "Features\t: half thumb fastmult vfp edsp neon vfpv3 tls vfpv4 idiva idivt vfpd32 lpae evtstrm aes pmull sha1 sha2 crc32\n"
-    "CPU implementer\t: 0x41\n"
-    "CPU architecture: 7\n"
-    "CPU variant\t: 0x1\n"
-    "CPU part\t: 0xd05\n"
-    "CPU revision\t: 0\n\n"
-    "Hardware\t: MT6835\n";
-
-static bool read_exact(int fd, void* buf, size_t len) {
-    auto* p = static_cast<uint8_t*>(buf);
-    while (len > 0) {
-        ssize_t n = read(fd, p, len);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            return false;
-        }
-        if (n == 0) return false;
-        p += n;
-        len -= static_cast<size_t>(n);
-    }
-    return true;
+static bool read_long_file(const char* path, long& out) {
+    FILE* f = fopen(path, "r");
+    if (!f) return false;
+    long v = 0;
+    bool ok = (fscanf(f, "%ld", &v) == 1 && v > 0);
+    fclose(f);
+    if (ok) out = v;
+    return ok;
 }
 
-static bool write_exact(int fd, const void* buf, size_t len) {
-    const auto* p = static_cast<const uint8_t*>(buf);
-    while (len > 0) {
-        ssize_t n = write(fd, p, len);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            return false;
+// Call in preAppSpecialize while sysfs cpufreq/cpu_capacity is readable
+static void detect_cpu_topology() {
+    CPU_ZERO(&g_big_mask);
+    CPU_ZERO(&g_little_mask);
+    g_has_hetero_cores = false;
+
+    long ncpu = sysconf(_SC_NPROCESSORS_CONF);
+    if (ncpu <= 1) return;
+    if (ncpu > 32) ncpu = 32;
+
+    long metric[32] = {0};
+    long max_m = 0, min_m = 0x7fffffffL;
+    int valid = 0;
+
+    for (long i = 0; i < ncpu; ++i) {
+        char path[96];
+        long val = 0;
+        snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%ld/cpufreq/cpuinfo_max_freq", i);
+        if (!read_long_file(path, val)) {
+            snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%ld/cpu_capacity", i);
+            read_long_file(path, val);
         }
-        p += n;
-        len -= static_cast<size_t>(n);
+        if (val > 0) {
+            metric[i] = val;
+            if (val > max_m) max_m = val;
+            if (val < min_m) min_m = val;
+            valid++;
+        }
     }
-    return true;
+
+    if (valid == ncpu && max_m > min_m) {
+        long threshold = min_m + ((max_m - min_m) / 2);
+        for (long i = 0; i < ncpu; ++i) {
+            if (metric[i] >= threshold) CPU_SET(i, &g_big_mask);
+            else CPU_SET(i, &g_little_mask);
+        }
+    } else if (ncpu == 8) {
+        // Fallback for standard 2+6 big.LITTLE SoCs (e.g., MT6835 / Dimensity 6400)
+        for (long i = 0; i < 6; ++i) CPU_SET(i, &g_little_mask);
+        for (long i = 6; i < 8; ++i) CPU_SET(i, &g_big_mask);
+    }
+
+    if (CPU_COUNT(&g_big_mask) >= 2 && CPU_COUNT(&g_little_mask) >= 2) {
+        g_has_hetero_cores = true;
+    }
 }
 
-static bool patch_prop_at(void* base, size_t region_len, uint32_t off,
-                          const char* expected_name, const char* fake_val) {
-    if (!base || !expected_name || !fake_val) return false;
-    size_t name_len = strlen(expected_name);
-    if (static_cast<size_t>(off) + 96 + name_len + 1 > region_len) return false;
-
-    auto* pi = reinterpret_cast<RawPropInfo*>(static_cast<uint8_t*>(base) + off);
-    if (strcmp(pi->name, expected_name) != 0) return false;
-
-    uint32_t old_serial = __atomic_load_n(&pi->serial, __ATOMIC_RELAXED);
-    if ((old_serial & (1u << 16)) != 0) return false;  // Skip long properties
-
-    size_t new_len = strlen(fake_val);
-    if (new_len >= PROP_VALUE_MAX) new_len = PROP_VALUE_MAX - 1;
-    memcpy(pi->value, fake_val, new_len);
-    memset(pi->value + new_len, 0, PROP_VALUE_MAX - new_len);
-
-    uint32_t new_serial = (static_cast<uint32_t>(new_len) << 24) | ((old_serial + 2u) & 0x00FFFFFEu);
-    __atomic_store_n(&pi->serial, new_serial, __ATOMIC_RELEASE);
-    return true;
+static inline void pin_current_thread_little() {
+    if (g_has_hetero_cores) {
+        sched_setaffinity(0, sizeof(g_little_mask), &g_little_mask);
+    }
 }
 
-// =====================================================================================================
-// Companion (Runs as root in daemon context; forks before setns so daemon namespace stays untouched)
-// =====================================================================================================
-
-static void companion_apply_mounts(const CompanionReq& req) {
-    if (req.pid <= 1) return;
-
-    char ns_path[64];
-    snprintf(ns_path, sizeof(ns_path), "/proc/%d/ns/mnt", req.pid);
-    int ns_fd = open(ns_path, O_RDONLY);
-    if (ns_fd < 0) return;
-
-    if (setns(ns_fd, CLONE_NEWNS) != 0) {
-        close(ns_fd);
-        return;
-    }
-    close(ns_fd);
-
-    char stage[64];
-    snprintf(stage, sizeof(stage), "/dev/.vg_%d", req.pid);
-    mkdir(stage, 0755);
-    if (mount("tmpfs", stage, "tmpfs", MS_NOSUID | MS_NODEV, "mode=0755,size=8m") != 0) {
-        rmdir(stage);
-        return;
-    }
-
-    static constexpr const char kSysFileCtx[] = "u:object_r:system_file:s0";
-
-    // 1. Bind-mount fake 32-bit ARMv7 /proc/cpuinfo
-    {
-        char cpu_dst[96];
-        snprintf(cpu_dst, sizeof(cpu_dst), "%s/cpuinfo", stage);
-        int fd = open(cpu_dst, O_CREAT | O_WRONLY | O_TRUNC, 0444);
-        if (fd >= 0) {
-            bool ok = write_exact(fd, kFakeCpuInfo, sizeof(kFakeCpuInfo) - 1);
-            close(fd);
-            if (ok) {
-                chmod(cpu_dst, 0444);
-                lsetxattr(cpu_dst, "security.selinux", kSysFileCtx, sizeof(kSysFileCtx), 0);
-                mount(cpu_dst, "/proc/cpuinfo", nullptr, MS_BIND, nullptr);
-                mount(nullptr, "/proc/cpuinfo", nullptr, MS_BIND | MS_REMOUNT | MS_RDONLY, nullptr);
-            }
-        }
-    }
-
-    // 2. Copy, patch, relabel, and bind-mount each targeted /dev/__properties__/* file
-    std::vector<std::string_view> seen_paths;
-    uint32_t count = req.count > kMaxPatches ? kMaxPatches : req.count;
-    for (uint32_t i = 0; i < count; ++i) {
-        const char* src = req.patches[i].path;
-        if (!src[0]) continue;
-
-        bool already = false;
-        for (uint32_t j = 0; j < i; ++j) {
-            if (strcmp(req.patches[j].path, src) == 0) { already = true; break; }
-        }
-        if (already) continue;
-
-        struct stat st{};
-        if (stat(src, &st) != 0 || st.st_size <= 0 || st.st_size > 4 * 1024 * 1024) continue;
-
-        int sfd = open(src, O_RDONLY);
-        if (sfd < 0) continue;
-
-        std::vector<uint8_t> buf(static_cast<size_t>(st.st_size));
-        bool rok = read_exact(sfd, buf.data(), buf.size());
-        close(sfd);
-        if (!rok) continue;
-
-        bool patched_any = false;
-        for (uint32_t k = i; k < count; ++k) {
-            if (strcmp(req.patches[k].path, src) == 0) {
-                if (patch_prop_at(buf.data(), buf.size(), req.patches[k].file_off,
-                                  req.patches[k].name, req.patches[k].value)) {
-                    patched_any = true;
-                }
-            }
-        }
-        if (!patched_any) continue;
-
-        char dst[96];
-        snprintf(dst, sizeof(dst), "%s/prop_%u", stage, i);
-        int dfd = open(dst, O_CREAT | O_WRONLY | O_TRUNC, 0444);
-        if (dfd < 0) continue;
-        bool wok = write_exact(dfd, buf.data(), buf.size());
-        close(dfd);
-        if (!wok) continue;
-
-        chmod(dst, st.st_mode & 07777);
-        char se_ctx[256] = {0};
-        ssize_t se_len = lgetxattr(src, "security.selinux", se_ctx, sizeof(se_ctx) - 1);
-        if (se_len > 0) {
-            lsetxattr(dst, "security.selinux", se_ctx, static_cast<size_t>(se_len), 0);
-        } else {
-            lsetxattr(dst, "security.selinux", kSysFileCtx, sizeof(kSysFileCtx), 0);
-        }
-
-        mount(dst, src, nullptr, MS_BIND, nullptr);
-        mount(nullptr, src, nullptr, MS_BIND | MS_REMOUNT | MS_RDONLY, nullptr);
-    }
-
-    // 3. Hide 64-bit library directories behind empty read-only tmpfs mounts
-    static constexpr const char* kLib64Dirs[] = {
-        "/system/lib64",
-        "/vendor/lib64",
-        "/system_ext/lib64",
-        "/odm/lib64",
-    };
-    for (const char* dir : kLib64Dirs) {
-        struct stat st{};
-        if (lstat(dir, &st) == 0 && S_ISDIR(st.st_mode)) {
-            if (mount("tmpfs", dir, "tmpfs", MS_NOSUID | MS_NODEV, "mode=0555,size=4k") == 0) {
-                lsetxattr(dir, "security.selinux", kSysFileCtx, sizeof(kSysFileCtx), 0);
-                mount(nullptr, dir, nullptr, MS_REMOUNT | MS_RDONLY | MS_NOSUID | MS_NODEV, nullptr);
-            }
-        }
-    }
-
-    // Detach staging tmpfs and remove temporary mountpoint from /dev
-    umount2(stage, MNT_DETACH);
-    rmdir(stage);
+static bool starts_with(const char* s, const char* prefix) {
+    return strncmp(s, prefix, strlen(prefix)) == 0;
 }
 
-static void companion_entry(int client) {
-    CompanionReq req{};
-    uint8_t ack = 0;
-    if (read_exact(client, &req, sizeof(req))) {
-        pid_t child = fork();
-        if (child == 0) {
-            companion_apply_mounts(req);
-            _exit(0);
-        } else if (child > 0) {
-            int status = 0;
-            waitpid(child, &status, 0);
-            ack = 1;
-        }
-    }
-    write_exact(client, &ack, 1);
+static bool is_critical_game_thread(const char* name) {
+    return strcmp(name, "UnityMain") == 0 ||
+           starts_with(name, "UnityGfxDevice") ||
+           strcmp(name, "RenderThread") == 0;
 }
 
-// =====================================================================================================
-// Pre-Specialize (Runs as UID 0 in CODM's forked child: isolate mount-NS + COW property remap + PER_LINUX32)
-// =====================================================================================================
+static bool is_background_noise_thread(const char* name) {
+    return strcmp(name, "HeapTaskDaemon") == 0 ||
+           strcmp(name, "FinalizerDaemon") == 0 ||
+           strcmp(name, "ReferenceQueueD") == 0 ||
+           strcmp(name, "FinalizerWatchd") == 0 ||
+           strcmp(name, "Profile Saver") == 0 ||
+           starts_with(name, "Jit thread pool") ||
+           starts_with(name, "Binder:") ||
+           starts_with(name, "CrashSight") ||
+           starts_with(name, "TDataMaster") ||
+           starts_with(name, "GCloud") ||
+           starts_with(name, "MSDK") ||
+           starts_with(name, "Firebase") ||
+           starts_with(name, "AppsFlyer") ||
+           starts_with(name, "Bugly") ||
+           starts_with(name, "OkHttp") ||
+           starts_with(name, "AsyncTask") ||
+           starts_with(name, "AudioTrack") ||
+           starts_with(name, "AK::") ||
+           starts_with(name, "FMOD") ||
+           starts_with(name, "hwuiTask") ||
+           starts_with(name, "queued-work-loo") ||
+           starts_with(name, "pool-");
+}
 
-static bool find_prop_vma(uintptr_t addr, PropVma& out) {
+static bool is_low_priority_daemon(const char* name) {
+    return strcmp(name, "HeapTaskDaemon") == 0 ||
+           strcmp(name, "Profile Saver") == 0 ||
+           starts_with(name, "Jit thread pool") ||
+           starts_with(name, "CrashSight") ||
+           starts_with(name, "TDataMaster") ||
+           starts_with(name, "Firebase") ||
+           starts_with(name, "AppsFlyer") ||
+           starts_with(name, "Bugly");
+}
+
+// Prefetch libunity.so executable/rodata pages once to prevent in-match page-fault hitches
+static bool prefetch_libunity_once() {
     FILE* fp = fopen("/proc/self/maps", "r");
     if (!fp) return false;
 
     bool found = false;
     char line[512];
     while (fgets(line, sizeof(line), fp)) {
-        unsigned long long start = 0, end = 0, foff = 0;
+        if (!strstr(line, "libunity.so")) continue;
+        unsigned long long start = 0, end = 0;
         char perms[8] = {0};
-        char path[256] = {0};
-        if (sscanf(line, "%llx-%llx %4s %llx %*x:%*x %*u %255s",
-                   &start, &end, perms, &foff, path) == 5) {
-            if (addr >= static_cast<uintptr_t>(start) && addr < static_cast<uintptr_t>(end)) {
-                if (strncmp(path, "/dev/__properties__/", 20) == 0) {
-                    out.start = static_cast<uintptr_t>(start);
-                    out.end = static_cast<uintptr_t>(end);
-                    out.file_off = foff;
-                    strncpy(out.path, path, sizeof(out.path) - 1);
-                    out.path[sizeof(out.path) - 1] = '\0';
+        if (sscanf(line, "%llx-%llx %4s", &start, &end, perms) == 3) {
+            if (perms[0] == 'r' && perms[1] == '-' && end > start) {
+                size_t len = static_cast<size_t>(end - start);
+                if (len <= 160u * 1024u * 1024u) {
+                    madvise(reinterpret_cast<void*>(static_cast<uintptr_t>(start)), len, MADV_WILLNEED);
                     found = true;
                 }
-                break;
             }
         }
     }
@@ -656,440 +418,172 @@ static bool find_prop_vma(uintptr_t addr, PropVma& out) {
     return found;
 }
 
-static void prepare_pre_specialize(zygisk::Api* api) {
-    // 1. Resolve target properties so Bionic maps their backing /dev/__properties__/* files
-    CompanionReq req{};
-    req.pid = getpid();
-    req.count = 0;
+static uint64_t read_tid_cpu_ticks(pid_t tid) {
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/self/task/%d/stat", tid);
+    FILE* f = fopen(path, "r");
+    if (!f) return 0;
 
-    std::vector<PropVma> vmas;
-    for (const auto& tp : kTargetProps) {
-        if (req.count >= kMaxPatches) break;
-        const prop_info* pi = __system_property_find(tp.name);
-        if (!pi) continue;
+    char buf[512];
+    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+    fclose(f);
+    if (n == 0) return 0;
+    buf[n] = '\0';
 
-        const auto* raw = reinterpret_cast<const RawPropInfo*>(pi);
-        if (strcmp(raw->name, tp.name) != 0) continue;
+    char* rp = strrchr(buf, ')');
+    if (!rp) return 0;
 
-        PropVma vma{};
-        if (!find_prop_vma(reinterpret_cast<uintptr_t>(pi), vma)) continue;
-
-        PropPatch& p = req.patches[req.count++];
-        strncpy(p.path, vma.path, sizeof(p.path) - 1);
-        p.path[sizeof(p.path) - 1] = '\0';
-        p.file_off = static_cast<uint32_t>((reinterpret_cast<uintptr_t>(pi) - vma.start) + vma.file_off);
-        strncpy(p.name, tp.name, sizeof(p.name) - 1);
-        p.name[sizeof(p.name) - 1] = '\0';
-        strncpy(p.value, tp.value, sizeof(p.value) - 1);
-        p.value[sizeof(p.value) - 1] = '\0';
-
-        bool seen = false;
-        for (const auto& existing : vmas) {
-            if (existing.start == vma.start) { seen = true; break; }
-        }
-        if (!seen) vmas.push_back(vma);
-    }
-
-    // 2. Create private mount namespace for CODM and let root companion apply VFS mounts
-    if (unshare(CLONE_NEWNS) == 0) {
-        mount(nullptr, "/", nullptr, MS_REC | MS_SLAVE, nullptr);
-        if (api) {
-            int cfd = api->connectCompanion();
-            if (cfd >= 0) {
-                uint8_t ack = 0;
-                if (write_exact(cfd, &req, sizeof(req))) {
-                    read_exact(cfd, &ack, 1);
-                }
-                close(cfd);
-            }
-        }
-    }
-
-    // 3. Remap already-mapped /dev/__properties__ VMAs privately (COW) and ensure all target props are patched
-    for (const auto& vma : vmas) {
-        size_t len = vma.end - vma.start;
-        if (len == 0) continue;
-
-        int fd = open(vma.path, O_RDONLY);
-        if (fd < 0) continue;
-
-        void* mapped = mmap(reinterpret_cast<void*>(vma.start), len,
-                            PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED,
-                            fd, static_cast<off_t>(vma.file_off));
-        close(fd);
-        if (mapped == MAP_FAILED) continue;
-
-        for (uint32_t i = 0; i < req.count; ++i) {
-            const PropPatch& p = req.patches[i];
-            if (strcmp(p.path, vma.path) != 0) continue;
-            if (p.file_off < vma.file_off) continue;
-            uint32_t rel_off = static_cast<uint32_t>(p.file_off - vma.file_off);
-            patch_prop_at(mapped, len, rel_off, p.name, p.value);
-        }
-        mprotect(mapped, len, PROT_READ);
-    }
-
-    // 4. Switch kernel uname() execution personality to 32-bit for raw syscalls
-    personality(PER_LINUX32);
-}
-
-// =====================================================================================================
-// Post-Specialize (JNI Build + os.arch + Clean Unity/GCloud-only GOT hooks; libanogs.so untouched)
-// =====================================================================================================
-
-using uname_t = int (*)(struct utsname*);
-using android_dlopen_ext_t = void* (*)(const char*, int, const android_dlextinfo*);
-using dlopen_t = void* (*)(const char*, int);
-
-static std::atomic<bool> post_hooked{false};
-static std::mutex patch_mtx;
-
-static uname_t orig_javacore_uname = nullptr;
-static android_dlopen_ext_t orig_android_dlopen_ext = nullptr;
-static dlopen_t orig_art_dlopen = nullptr;
-
-static bool is_64bit_bin_path(const char* path) {
-    if (!path) return false;
-    return strcmp(path, "/system/bin/app_process64") == 0 ||
-           strcmp(path, "/system/bin/linker64") == 0 ||
-           strcmp(path, "/apex/com.android.runtime/bin/linker64") == 0;
-}
-
-static int hooked_uname(struct utsname* buf) {
-    int ret = orig_javacore_uname ? orig_javacore_uname(buf) : ::uname(buf);
-    if (ret == 0 && buf) {
-        strncpy(buf->machine, "armv7l", sizeof(buf->machine) - 1);
-        buf->machine[sizeof(buf->machine) - 1] = '\0';
-    }
-    return ret;
-}
-
-static int hooked_access(const char* pathname, int mode) {
-    if (is_64bit_bin_path(pathname)) {
-        errno = ENOENT;
-        return -1;
-    }
-    return ::access(pathname, mode);
-}
-
-static int hooked_faccessat(int dirfd, const char* pathname, int mode, int flags) {
-    if (is_64bit_bin_path(pathname)) {
-        errno = ENOENT;
-        return -1;
-    }
-    return ::faccessat(dirfd, pathname, mode, flags);
-}
-
-static int hooked_stat(const char* pathname, struct stat* st) {
-    if (is_64bit_bin_path(pathname)) {
-        errno = ENOENT;
-        return -1;
-    }
-    return ::stat(pathname, st);
-}
-
-static int hooked_lstat(const char* pathname, struct stat* st) {
-    if (is_64bit_bin_path(pathname)) {
-        errno = ENOENT;
-        return -1;
-    }
-    return ::lstat(pathname, st);
-}
-
-static void patch_loaded_game_libs();
-static void* hooked_game_dlopen(const char* filename, int flags);
-
-// Strictly Unity/GCloud libraries — NEVER touch libanogs.so or libanort.so
-static bool is_target_game_lib(const char* name) {
-    if (!name) return false;
-    return strstr(name, "libunity.so") != nullptr ||
-           strstr(name, "libgcloud.so") != nullptr ||
-           strstr(name, "libgcloudcore.so") != nullptr ||
-           strstr(name, "libtgpa.so") != nullptr;
-}
-
-static int get_page_prot(uintptr_t addr) {
-    FILE* fp = fopen("/proc/self/maps", "r");
-    if (!fp) return PROT_READ | PROT_WRITE;
-
-    int prot = PROT_READ | PROT_WRITE;
-    char line[512];
-    while (fgets(line, sizeof(line), fp)) {
-        unsigned long long start = 0, end = 0;
-        char perms[8] = {0};
-        if (sscanf(line, "%llx-%llx %4s", &start, &end, perms) == 3) {
-            if (addr >= static_cast<uintptr_t>(start) && addr < static_cast<uintptr_t>(end)) {
-                prot = 0;
-                if (perms[0] == 'r') prot |= PROT_READ;
-                if (perms[1] == 'w') prot |= PROT_WRITE;
-                if (perms[2] == 'x') prot |= PROT_EXEC;
-                break;
-            }
-        }
-    }
-    fclose(fp);
-    return prot;
-}
-
-static void* resolve_replacement(const char* sym) {
-    if (!sym) return nullptr;
-    if (strcmp(sym, "uname") == 0)     return reinterpret_cast<void*>(hooked_uname);
-    if (strcmp(sym, "access") == 0)    return reinterpret_cast<void*>(hooked_access);
-    if (strcmp(sym, "faccessat") == 0) return reinterpret_cast<void*>(hooked_faccessat);
-    if (strcmp(sym, "stat") == 0)      return reinterpret_cast<void*>(hooked_stat);
-    if (strcmp(sym, "lstat") == 0)     return reinterpret_cast<void*>(hooked_lstat);
-    if (strcmp(sym, "dlopen") == 0)    return reinterpret_cast<void*>(hooked_game_dlopen);
-    return nullptr;
-}
-
-static void patch_rel_table(uintptr_t base, const Elf32_Rel* rels, size_t count,
-                            const Elf32_Sym* symtab, const char* strtab, uintptr_t pagesize) {
-    if (!rels || !symtab || !strtab) return;
-    for (size_t i = 0; i < count; ++i) {
-        uint32_t rtype = ELF32_R_TYPE(rels[i].r_info);
-        if (rtype != R_ARM_JUMP_SLOT && rtype != R_ARM_GLOB_DAT) continue;
-        uint32_t sym_idx = ELF32_R_SYM(rels[i].r_info);
-        const char* sym_name = strtab + symtab[sym_idx].st_name;
-        void* rep = resolve_replacement(sym_name);
-        if (!rep) continue;
-
-        auto** slot = reinterpret_cast<void**>(base + rels[i].r_offset);
-        if (*slot == rep) continue;
-
-        uintptr_t page = reinterpret_cast<uintptr_t>(slot) & ~(pagesize - 1);
-        int orig_prot = get_page_prot(page);
-        if ((orig_prot & PROT_WRITE) == 0) {
-            if (mprotect(reinterpret_cast<void*>(page), pagesize, orig_prot | PROT_WRITE) != 0) {
-                continue;
-            }
-        }
-        *slot = rep;
-        if ((orig_prot & PROT_WRITE) == 0) {
-            mprotect(reinterpret_cast<void*>(page), pagesize, orig_prot);
-        }
-    }
-}
-
-static int dl_phdr_patch_cb(struct dl_phdr_info* info, size_t, void*) {
-    if (!info || !info->dlpi_name || !is_target_game_lib(info->dlpi_name)) return 0;
-
-    uintptr_t base = static_cast<uintptr_t>(info->dlpi_addr);
-    const Elf32_Dyn* dyn = nullptr;
-    for (Elf32_Half i = 0; i < info->dlpi_phnum; ++i) {
-        if (info->dlpi_phdr[i].p_type == PT_DYNAMIC) {
-            dyn = reinterpret_cast<const Elf32_Dyn*>(base + info->dlpi_phdr[i].p_vaddr);
-            break;
-        }
-    }
-    if (!dyn) return 0;
-
-    uintptr_t symtab_v = 0, strtab_v = 0, jmprel_v = 0, rel_v = 0;
-    size_t pltrelsz = 0, relsz = 0;
-    bool plt_is_rel = true;
-
-    for (const Elf32_Dyn* d = dyn; d->d_tag != DT_NULL; ++d) {
-        switch (d->d_tag) {
-            case DT_SYMTAB:   symtab_v = d->d_un.d_ptr; break;
-            case DT_STRTAB:   strtab_v = d->d_un.d_ptr; break;
-            case DT_JMPREL:   jmprel_v = d->d_un.d_ptr; break;
-            case DT_PLTRELSZ: pltrelsz = d->d_un.d_val; break;
-            case DT_PLTREL:   plt_is_rel = (d->d_un.d_val == DT_REL); break;
-            case DT_REL:      rel_v    = d->d_un.d_ptr; break;
-            case DT_RELSZ:    relsz    = d->d_un.d_val; break;
-            default: break;
-        }
-    }
-    if (!symtab_v || !strtab_v) return 0;
-
-    auto fix_ptr = [base](uintptr_t v) -> uintptr_t {
-        return (v < base) ? (base + v) : v;
-    };
-
-    const auto* symtab = reinterpret_cast<const Elf32_Sym*>(fix_ptr(symtab_v));
-    const auto* strtab = reinterpret_cast<const char*>(fix_ptr(strtab_v));
-    uintptr_t pagesize = static_cast<uintptr_t>(sysconf(_SC_PAGESIZE));
-
-    if (plt_is_rel && jmprel_v && pltrelsz >= sizeof(Elf32_Rel)) {
-        const auto* jmprel = reinterpret_cast<const Elf32_Rel*>(fix_ptr(jmprel_v));
-        patch_rel_table(base, jmprel, pltrelsz / sizeof(Elf32_Rel), symtab, strtab, pagesize);
-    }
-    if (rel_v && relsz >= sizeof(Elf32_Rel)) {
-        const auto* rel = reinterpret_cast<const Elf32_Rel*>(fix_ptr(rel_v));
-        patch_rel_table(base, rel, relsz / sizeof(Elf32_Rel), symtab, strtab, pagesize);
+    // After ") ": state(3) ppid(4) pgrp(5) sess(6) tty(7) tpgid(8) flags(9)
+    // minflt(10) cminflt(11) majflt(12) cmajflt(13) utime(14) stime(15)
+    unsigned long long utime = 0, stime = 0;
+    if (sscanf(rp + 2, "%*c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %llu %llu",
+               &utime, &stime) == 2) {
+        return static_cast<uint64_t>(utime + stime);
     }
     return 0;
 }
 
-static void patch_loaded_game_libs() {
-    std::lock_guard<std::mutex> lock(patch_mtx);
-    dl_iterate_phdr(dl_phdr_patch_cb, nullptr);
-}
+// Dynamic ADPF (APerformanceHintManager) wrappers for API 29 NDK compatibility
+struct APerformanceHintManager;
+struct APerformanceHintSession;
+using adpf_get_mgr_t = APerformanceHintManager* (*)();
+using adpf_create_t  = APerformanceHintSession* (*)(APerformanceHintManager*, const int32_t*, size_t, int64_t);
+using adpf_report_t  = int (*)(APerformanceHintSession*, int64_t);
+using adpf_close_t   = void (*)(APerformanceHintSession*);
 
-static void* hooked_android_dlopen_ext(const char* filename, int flags, const android_dlextinfo* extinfo) {
-    void* handle = orig_android_dlopen_ext
-                       ? orig_android_dlopen_ext(filename, flags, extinfo)
-                       : ::android_dlopen_ext(filename, flags, extinfo);
-    if (handle && is_target_game_lib(filename)) {
-        patch_loaded_game_libs();
-    }
-    return handle;
-}
+static void* optimizer_thread_main(void*) {
+    pthread_setname_np(pthread_self(), "AsyncTask #9");
+    pin_current_thread_little();
+    setpriority(PRIO_PROCESS, gettid(), 10);
 
-static void* hooked_art_dlopen(const char* filename, int flags) {
-    void* handle = orig_art_dlopen ? orig_art_dlopen(filename, flags) : ::dlopen(filename, flags);
-    if (handle && is_target_game_lib(filename)) {
-        patch_loaded_game_libs();
-    }
-    return handle;
-}
+    // Keep Scudo allocator pages warm for 10s to cut combat mmap/page-fault churn
+    mallopt(M_DECAY_TIME, 10);
 
-static void* hooked_game_dlopen(const char* filename, int flags) {
-    void* handle = ::dlopen(filename, flags);
-    if (handle && is_target_game_lib(filename)) {
-        patch_loaded_game_libs();
-    }
-    return handle;
-}
+    void* libandroid = dlopen("libandroid.so", RTLD_NOW);
+    auto adpf_get_mgr = libandroid ? reinterpret_cast<adpf_get_mgr_t>(dlsym(libandroid, "APerformanceHint_getManager")) : nullptr;
+    auto adpf_create  = libandroid ? reinterpret_cast<adpf_create_t>(dlsym(libandroid, "APerformanceHint_createSession")) : nullptr;
+    auto adpf_report  = libandroid ? reinterpret_cast<adpf_report_t>(dlsym(libandroid, "APerformanceHint_reportActualWorkDuration")) : nullptr;
+    auto adpf_close   = libandroid ? reinterpret_cast<adpf_close_t>(dlsym(libandroid, "APerformanceHint_closeSession")) : nullptr;
 
-template <typename ApiT>
-static auto register_plt_sym(ApiT* api, dev_t dev, ino_t ino, const char*,
-                             const char* sym, void* rep, void** orig, int)
-    -> decltype(api->pltHookRegister(dev, ino, sym, rep, orig), void()) {
-    api->pltHookRegister(dev, ino, sym, rep, orig);
-}
+    APerformanceHintManager* hint_mgr = adpf_get_mgr ? adpf_get_mgr() : nullptr;
+    APerformanceHintSession* hint_sess = nullptr;
 
-template <typename ApiT>
-static void register_plt_sym(ApiT* api, dev_t, ino_t, const char* regex,
-                             const char* sym, void* rep, void** orig, long) {
-    api->pltHookRegister(regex, sym, rep, orig);
-}
+    int32_t sess_tids[4] = {0};
+    size_t sess_count = 0;
 
-static void install_startup_plt_hooks(zygisk::Api* api) {
-    if (!api) return;
-    FILE* fp = fopen("/proc/self/maps", "r");
-    if (!fp) return;
+    bool prefetched_unity = false;
+    pid_t unity_main_tid = -1;
+    uint64_t prev_ticks = 0;
+    long clk_tck = sysconf(_SC_CLK_TCK);
+    if (clk_tck <= 0) clk_tck = 100;
 
-    bool did_javacore = false, did_nativeloader = false, did_art = false;
-    char line[512];
-    while (fgets(line, sizeof(line), fp)) {
-        unsigned int maj = 0, min = 0;
-        unsigned long long ino = 0;
-        char path[256] = {0};
-        if (sscanf(line, "%*llx-%*llx %*4s %*llx %x:%x %llu %255s",
-                   &maj, &min, &ino, path) != 4) {
-            continue;
+    static constexpr unsigned int kScanSec = 3;
+    static constexpr int64_t kTargetFrameNs = 11111111LL;  // 90 FPS target
+
+    for (;;) {
+        sleep(kScanSec);
+
+        if (!prefetched_unity) {
+            prefetched_unity = prefetch_libunity_once();
         }
-        dev_t dev = static_cast<dev_t>(makedev(maj, min));
-        ino_t inode = static_cast<ino_t>(ino);
 
-        if (!did_javacore && strstr(path, "libjavacore.so")) {
-            did_javacore = true;
-            register_plt_sym(api, dev, inode, ".*libjavacore\\.so$", "uname",
-                             reinterpret_cast<void*>(hooked_uname),
-                             reinterpret_cast<void**>(&orig_javacore_uname), 0);
-        } else if (!did_nativeloader && strstr(path, "libnativeloader.so")) {
-            did_nativeloader = true;
-            register_plt_sym(api, dev, inode, ".*libnativeloader\\.so$", "android_dlopen_ext",
-                             reinterpret_cast<void*>(hooked_android_dlopen_ext),
-                             reinterpret_cast<void**>(&orig_android_dlopen_ext), 0);
-        } else if (!did_art && strstr(path, "libart.so")) {
-            did_art = true;
-            register_plt_sym(api, dev, inode, ".*libart\\.so$", "dlopen",
-                             reinterpret_cast<void*>(hooked_art_dlopen),
-                             reinterpret_cast<void**>(&orig_art_dlopen), 0);
+        int32_t found_tids[4] = {0};
+        size_t found_count = 0;
+        pid_t current_unity_main = -1;
+
+        DIR* dir = opendir("/proc/self/task");
+        if (dir) {
+            struct dirent* ent;
+            while ((ent = readdir(dir)) != nullptr) {
+                if (ent->d_name[0] < '0' || ent->d_name[0] > '9') continue;
+                pid_t tid = static_cast<pid_t>(atoi(ent->d_name));
+                if (tid <= 0) continue;
+
+                char comm_path[64];
+                snprintf(comm_path, sizeof(comm_path), "/proc/self/task/%d/comm", tid);
+                FILE* cf = fopen(comm_path, "r");
+                if (!cf) continue;
+
+                char name[32] = {0};
+                if (fgets(name, sizeof(name), cf)) {
+                    size_t l = strlen(name);
+                    while (l > 0 && (name[l - 1] == '\n' || name[l - 1] == '\r')) {
+                        name[--l] = '\0';
+                    }
+                    if (is_critical_game_thread(name)) {
+                        if (g_has_hetero_cores) {
+                            sched_setaffinity(tid, sizeof(g_big_mask), &g_big_mask);
+                        }
+                        setpriority(PRIO_PROCESS, tid, -8);
+
+                        if (found_count < 4) found_tids[found_count++] = static_cast<int32_t>(tid);
+                        if (strcmp(name, "UnityMain") == 0) current_unity_main = tid;
+                    } else if (is_background_noise_thread(name)) {
+                        if (g_has_hetero_cores) {
+                            sched_setaffinity(tid, sizeof(g_little_mask), &g_little_mask);
+                        }
+                        if (is_low_priority_daemon(name)) {
+                            setpriority(PRIO_PROCESS, tid, 6);
+                        }
+                    }
+                }
+                fclose(cf);
+            }
+            closedir(dir);
+        }
+
+        // Maintain ADPF hint session for UnityMain + UnityGfxDeviceW + RenderThread
+        if (hint_mgr && adpf_create && adpf_report && found_count > 0) {
+            bool changed = (found_count != sess_count);
+            for (size_t i = 0; !changed && i < found_count; ++i) {
+                if (found_tids[i] != sess_tids[i]) changed = true;
+            }
+            if (changed) {
+                if (hint_sess && adpf_close) {
+                    adpf_close(hint_sess);
+                    hint_sess = nullptr;
+                }
+                hint_sess = adpf_create(hint_mgr, found_tids, found_count, kTargetFrameNs);
+                if (hint_sess) {
+                    memcpy(sess_tids, found_tids, found_count * sizeof(int32_t));
+                    sess_count = found_count;
+                } else {
+                    sess_count = 0;
+                }
+            }
+
+            // Load-aware boost: pulse PowerHAL only while UnityMain is actively rendering (>30% core load)
+            if (hint_sess && current_unity_main > 0) {
+                uint64_t ticks = read_tid_cpu_ticks(current_unity_main);
+                if (current_unity_main == unity_main_tid && ticks > prev_ticks) {
+                    uint64_t delta = ticks - prev_ticks;
+                    uint64_t active_threshold = static_cast<uint64_t>(clk_tck * kScanSec * 30 / 100);
+                    if (delta >= active_threshold) {
+                        adpf_report(hint_sess, 11800000LL);
+                    }
+                }
+                unity_main_tid = current_unity_main;
+                prev_ticks = ticks;
+            }
         }
     }
-    fclose(fp);
-    api->pltHookCommit();
+    return nullptr;
 }
 
-static void set_static_string(JNIEnv* env, jclass cls, const char* field, const char* val) {
-    jfieldID fid = env->GetStaticFieldID(cls, field, "Ljava/lang/String;");
-    if (!fid || env->ExceptionCheck()) { env->ExceptionClear(); return; }
-    jstring s = env->NewStringUTF(val);
-    if (s) {
-        env->SetStaticObjectField(cls, fid, s);
-        env->DeleteLocalRef(s);
-    }
-    if (env->ExceptionCheck()) env->ExceptionClear();
-}
-
-static void set_static_string_array(JNIEnv* env, jclass cls, const char* field,
-                                    const char* const* items, jsize count) {
-    jfieldID fid = env->GetStaticFieldID(cls, field, "[Ljava/lang/String;");
-    if (!fid || env->ExceptionCheck()) { env->ExceptionClear(); return; }
-    jclass str_cls = env->FindClass("java/lang/String");
-    if (!str_cls || env->ExceptionCheck()) { env->ExceptionClear(); return; }
-    jobjectArray arr = env->NewObjectArray(count, str_cls, nullptr);
-    if (arr) {
-        for (jsize i = 0; i < count; ++i) {
-            jstring s = env->NewStringUTF(items[i]);
-            env->SetObjectArrayElement(arr, i, s);
-            env->DeleteLocalRef(s);
+static void start() {
+    if (!g_opt_started.test_and_set(std::memory_order_relaxed)) {
+        pthread_t th;
+        if (pthread_create(&th, nullptr, optimizer_thread_main, nullptr) == 0) {
+            pthread_detach(th);
         }
-        env->SetStaticObjectField(cls, fid, arr);
-        env->DeleteLocalRef(arr);
     }
-    env->DeleteLocalRef(str_cls);
-    if (env->ExceptionCheck()) env->ExceptionClear();
 }
 
-static void spoof_java_build(JNIEnv* env) {
-    if (!env) return;
-
-    jclass build_cls = env->FindClass("android/os/Build");
-    if (build_cls && !env->ExceptionCheck()) {
-        static const char* const abis32[] = {"armeabi-v7a", "armeabi"};
-        set_static_string(env, build_cls, "CPU_ABI", "armeabi-v7a");
-        set_static_string(env, build_cls, "CPU_ABI2", "armeabi");
-        set_static_string_array(env, build_cls, "SUPPORTED_ABIS", abis32, 2);
-        set_static_string_array(env, build_cls, "SUPPORTED_32_BIT_ABIS", abis32, 2);
-        set_static_string_array(env, build_cls, "SUPPORTED_64_BIT_ABIS", nullptr, 0);
-        env->DeleteLocalRef(build_cls);
-    }
-    if (env->ExceptionCheck()) env->ExceptionClear();
-
-    jclass sys_cls = env->FindClass("java/lang/System");
-    if (sys_cls && !env->ExceptionCheck()) {
-        jmethodID set_prop = env->GetStaticMethodID(
-            sys_cls, "setProperty", "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;");
-        if (set_prop && !env->ExceptionCheck()) {
-            jstring k = env->NewStringUTF("os.arch");
-            jstring v = env->NewStringUTF("armv7l");
-            jobject prev = env->CallStaticObjectMethod(sys_cls, set_prop, k, v);
-            if (prev) env->DeleteLocalRef(prev);
-            env->DeleteLocalRef(k);
-            env->DeleteLocalRef(v);
-        }
-        env->DeleteLocalRef(sys_cls);
-    }
-    if (env->ExceptionCheck()) env->ExceptionClear();
-}
-
-static void install_post_hooks(zygisk::Api* api, JNIEnv* env) {
-    if (post_hooked.exchange(true, std::memory_order_acq_rel)) return;
-    spoof_java_build(env);
-    install_startup_plt_hooks(api);
-}
-
-#else
-
-static void companion_entry(int client) {
-    uint8_t ack = 0;
-    write(client, &ack, 1);
-}
-static void prepare_pre_specialize(zygisk::Api*) {}
-static void install_post_hooks(zygisk::Api*, JNIEnv*) {}
-
-#endif
-
-}  // namespace codm_abi
+}  // namespace codm_opt
 
 // =====================================================================================================
-// DUAL PIPELINE: NDK (CODM) & LIBSENSOR/JAVA (BGMI)
+// DUAL PIPELINE (ALL CALIBRATED SENSORS): NDK (CODM) & LIBSENSOR/JAVA (BGMI)
 // =====================================================================================================
-
-// Calibrated magnetometer (type 2) is used everywhere; hard-iron offsets are no longer applied.
 
 static gl::VirtualGyro vg;
 static std::mutex vg_lock;
@@ -1121,7 +615,6 @@ static seq_enableSensor_t orig_seq_enableSensor = nullptr;
 static seq_enableSensorPtr_t orig_seq_enableSensorPtr = nullptr;
 static seq_setEventRate_t orig_seq_setEventRate = nullptr;
 
-// Separated NDK vs libsensor queue pointers so they are never mixed across APIs
 static const ASensor* g_hw_accel = nullptr;
 static std::atomic<ASensorEventQueue*> g_ndk_gyro_queue{nullptr};
 static std::atomic<void*> g_seq_gyro_queue{nullptr};
@@ -1131,10 +624,7 @@ static std::atomic<bool> g_hijacked_ndk_accel{false};
 static std::atomic<bool> g_hijacked_seq_accel{false};
 
 static std::atomic<int32_t> g_acc_handle{-1};
-static std::atomic<int32_t> g_gyro4_handle{-1};
-static std::atomic<int32_t> g_gyro16_handle{-1};
 static std::atomic<int32_t> g_gyro_handle{-1};
-static std::atomic<int32_t> g_gyro_type{ASENSOR_TYPE_GYROSCOPE};
 
 static std::atomic<int> own_state{0};
 static std::atomic_flag own_started = ATOMIC_FLAG_INIT;
@@ -1143,7 +633,6 @@ static int64_t g_last_gyro_ts = 0;
 static uint64_t g_last_emitted_seq = 0;
 static bool g_pending_synth = false;
 
-// Thread-local guards prevent our private thread or nested NDK calls from triggering hooks
 static thread_local bool g_is_own_thread = false;
 static thread_local bool g_in_ndk_call = false;
 
@@ -1154,11 +643,11 @@ static inline void feed_mag_cal(const ASensorEvent& e) {
     vg.on_mag({e.magnetic.x, e.magnetic.y, e.magnetic.z}, e.timestamp);
 }
 
-static inline void write_synthetic_gyro(ASensorEvent& dst, int32_t handle, int32_t type, float wx, float wy, float wz, int64_t base_ts) {
+static inline void write_synthetic_gyro(ASensorEvent& dst, int32_t handle, float wx, float wy, float wz, int64_t base_ts) {
     memset(&dst, 0, sizeof(ASensorEvent));
     dst.version = sizeof(ASensorEvent);
     dst.sensor = handle;
-    dst.type = type;
+    dst.type = ASENSOR_TYPE_GYROSCOPE;
     dst.gyro.status = ASENSOR_STATUS_ACCURACY_HIGH;
 
     int64_t latest = vg.latest_ts.load(std::memory_order_relaxed);
@@ -1167,18 +656,9 @@ static inline void write_synthetic_gyro(ASensorEvent& dst, int32_t handle, int32
     g_last_gyro_ts = ts;
     dst.timestamp = ts;
 
-    if (type == ASENSOR_TYPE_GYROSCOPE_UNCALIBRATED || type == 16) {
-        dst.uncalibrated_gyro.x_uncalib = wx;
-        dst.uncalibrated_gyro.y_uncalib = wy;
-        dst.uncalibrated_gyro.z_uncalib = wz;
-        dst.uncalibrated_gyro.x_bias = 0.0f;
-        dst.uncalibrated_gyro.y_bias = 0.0f;
-        dst.uncalibrated_gyro.z_bias = 0.0f;
-    } else {
-        dst.gyro.x = wx;
-        dst.gyro.y = wy;
-        dst.gyro.z = wz;
-    }
+    dst.gyro.x = wx;
+    dst.gyro.y = wy;
+    dst.gyro.z = wz;
 }
 
 #define VG_LOOPER_ID 3
@@ -1188,6 +668,9 @@ static void* sensor_thread_main(void*) {
 
     pthread_setname_np(pthread_self(), "AudioTrack");
     prctl(PR_SET_TIMERSLACK, 1, 0, 0, 0);
+
+    // Keep high-rate sensor fusion on LITTLE cores so it never preempts UnityMain/Render on big cores
+    codm_opt::pin_current_thread_little();
 
     struct sched_param sp = {};
     sp.sched_priority = 2;
@@ -1233,21 +716,20 @@ static void* sensor_thread_main(void*) {
             int h = fn_getSensorHandle(list[i]);
             if (t == ASENSOR_TYPE_ACCELEROMETER && g_acc_handle.load(std::memory_order_relaxed) == -1) {
                 g_acc_handle.store(h, std::memory_order_relaxed);
-            } else if ((t == ASENSOR_TYPE_GYROSCOPE || t == 4) && g_gyro4_handle.load(std::memory_order_relaxed) == -1) {
-                g_gyro4_handle.store(h, std::memory_order_relaxed);
-                if (g_gyro_handle.load(std::memory_order_relaxed) == -1) g_gyro_handle.store(h, std::memory_order_relaxed);
-            } else if ((t == ASENSOR_TYPE_GYROSCOPE_UNCALIBRATED || t == 16) && g_gyro16_handle.load(std::memory_order_relaxed) == -1) {
-                g_gyro16_handle.store(h, std::memory_order_relaxed);
+            } else if ((t == ASENSOR_TYPE_GYROSCOPE || t == 4) && g_gyro_handle.load(std::memory_order_relaxed) == -1) {
+                g_gyro_handle.store(h, std::memory_order_relaxed);
             }
         }
     }
 
     ALooper* looper = looperPrepare(ALOOPER_PREPARE_ALLOW_NON_CALLBACKS);
     ASensorEventQueue* q = looper ? createEventQueue(mgr, looper, VG_LOOPER_ID, nullptr, nullptr) : nullptr;
+
+    // Request calibrated Accelerometer (Type 1) and calibrated Magnetometer (Type 2)
     const ASensor* acc = getDefaultSensor(mgr, ASENSOR_TYPE_ACCELEROMETER);
-    g_hw_accel = acc;
-    // Calibrated magnetic field (type 2) only
     const ASensor* mag = getDefaultSensor(mgr, ASENSOR_TYPE_MAGNETIC_FIELD);
+    g_hw_accel = acc;
+
     if (!q || !acc || !mag) { own_state.store(-1, std::memory_order_relaxed); return nullptr; }
 
     if (registerSensor) {
@@ -1261,7 +743,6 @@ static void* sensor_thread_main(void*) {
     setEventRate(q, mag, 0);
     own_state.store(1, std::memory_order_release);
 
-    // If BGMI registered its libsensor gyro queue before this thread finished starting, attach hardware Accel clock now
     void* seq_q = g_seq_gyro_queue.load(std::memory_order_relaxed);
     int32_t acc_h = g_acc_handle.load(std::memory_order_relaxed);
     if (seq_q && orig_seq_enableSensor && acc_h != -1 && !g_hijacked_seq_accel.exchange(true, std::memory_order_relaxed)) {
@@ -1281,7 +762,7 @@ static void* sensor_thread_main(void*) {
                         g_acc_handle.store(ev[i].sensor, std::memory_order_relaxed);
                     }
                     feed_accel(ev[i]);
-                } else if (ev[i].type == ASENSOR_TYPE_MAGNETIC_FIELD) {
+                } else if (ev[i].type == ASENSOR_TYPE_MAGNETIC_FIELD || ev[i].type == 2) {
                     feed_mag_cal(ev[i]);
                 }
             }
@@ -1300,7 +781,7 @@ static inline void ensure_sensor_thread_started() {
 }
 
 // =====================================================================================================
-// 1. NDK PIPELINE (CODM) — Uses strictly ASensorEventQueue* and libandroid.so
+// 1. NDK PIPELINE (CODM) — Calibrated ASensorEventQueue* in libandroid.so
 // =====================================================================================================
 
 ssize_t hook_ASensorEventQueue_getEvents(ASensorEventQueue* queue, ASensorEvent* events, size_t count) {
@@ -1314,7 +795,7 @@ ssize_t hook_ASensorEventQueue_getEvents(ASensorEventQueue* queue, ASensorEvent*
             const float wx = vg.out_x.load(std::memory_order_relaxed);
             const float wy = vg.out_y.load(std::memory_order_relaxed);
             const float wz = vg.out_z.load(std::memory_order_relaxed);
-            write_synthetic_gyro(events[0], handle, g_gyro_type.load(std::memory_order_relaxed), wx, wy, wz, vg.latest_ts.load(std::memory_order_relaxed));
+            write_synthetic_gyro(events[0], handle, wx, wy, wz, vg.latest_ts.load(std::memory_order_relaxed));
             return 1;
         }
     }
@@ -1339,10 +820,9 @@ ssize_t hook_ASensorEventQueue_getEvents(ASensorEventQueue* queue, ASensorEvent*
             ASensorEvent& e = events[i];
             if (e.timestamp > batch_ts) batch_ts = e.timestamp;
 
-            if (e.type == ASENSOR_TYPE_GYROSCOPE || e.type == 4 || e.type == ASENSOR_TYPE_GYROSCOPE_UNCALIBRATED || e.type == 16) {
+            if (e.type == ASENSOR_TYPE_GYROSCOPE || e.type == 4) {
                 if (__builtin_expect(g_gyro_handle.load(std::memory_order_relaxed) == -1, 0)) {
                     g_gyro_handle.store(e.sensor, std::memory_order_relaxed);
-                    g_gyro_type.store(e.type, std::memory_order_relaxed);
                     g_ndk_gyro_queue.store(queue, std::memory_order_relaxed);
                     is_gyro_q = true;
                 }
@@ -1355,13 +835,13 @@ ssize_t hook_ASensorEventQueue_getEvents(ASensorEventQueue* queue, ASensorEvent*
                     g_in_ndk_call = false;
                 }
 
-                write_synthetic_gyro(e, e.sensor, e.type, wx, wy, wz, e.timestamp);
+                write_synthetic_gyro(e, e.sensor, wx, wy, wz, e.timestamp);
                 emitted_gyro_in_batch = true;
                 g_last_emitted_seq = vg.seq.load(std::memory_order_relaxed);
             } else if (e.type == ASENSOR_TYPE_ACCELEROMETER && is_gyro_q && !game_wants_acc) {
                 int32_t handle = g_gyro_handle.load(std::memory_order_relaxed);
                 if (handle != -1) {
-                    write_synthetic_gyro(e, handle, g_gyro_type.load(std::memory_order_relaxed), wx, wy, wz, e.timestamp);
+                    write_synthetic_gyro(e, handle, wx, wy, wz, e.timestamp);
                     emitted_gyro_in_batch = true;
                     g_last_emitted_seq = vg.seq.load(std::memory_order_relaxed);
                 }
@@ -1374,7 +854,7 @@ ssize_t hook_ASensorEventQueue_getEvents(ASensorEventQueue* queue, ASensorEvent*
             if (handle != -1) {
                 g_last_emitted_seq = cur_seq;
                 if ((size_t)n < count) {
-                    write_synthetic_gyro(events[n], handle, g_gyro_type.load(std::memory_order_relaxed), wx, wy, wz, batch_ts);
+                    write_synthetic_gyro(events[n], handle, wx, wy, wz, batch_ts);
                     n++;
                 } else {
                     g_pending_synth = true;
@@ -1389,13 +869,13 @@ ssize_t hook_ASensorEventQueue_getEvents(ASensorEventQueue* queue, ASensorEvent*
         ASensorEvent& e = events[i];
         if (e.type == ASENSOR_TYPE_ACCELEROMETER) {
             feed_accel(e);
-        } else if (e.type == ASENSOR_TYPE_MAGNETIC_FIELD) {
+        } else if (e.type == ASENSOR_TYPE_MAGNETIC_FIELD || e.type == 2) {
             feed_mag_cal(e);
-        } else if (e.type == ASENSOR_TYPE_GYROSCOPE || e.type == 4 || e.type == ASENSOR_TYPE_GYROSCOPE_UNCALIBRATED || e.type == 16) {
+        } else if (e.type == ASENSOR_TYPE_GYROSCOPE || e.type == 4) {
             const float wx = vg.out_x.load(std::memory_order_relaxed);
             const float wy = vg.out_y.load(std::memory_order_relaxed);
             const float wz = vg.out_z.load(std::memory_order_relaxed);
-            write_synthetic_gyro(e, e.sensor, e.type, wx, wy, wz, e.timestamp);
+            write_synthetic_gyro(e, e.sensor, wx, wy, wz, e.timestamp);
         }
     }
     return n;
@@ -1405,9 +885,8 @@ static void track_ndk_subscription(ASensorEventQueue* queue, ASensor const* sens
     if (g_is_own_thread || !fn_getSensorType || !sensor) return;
     ensure_sensor_thread_started();
     int type = fn_getSensorType(sensor);
-    if (type == ASENSOR_TYPE_GYROSCOPE || type == 4 || type == ASENSOR_TYPE_GYROSCOPE_UNCALIBRATED || type == 16) {
+    if (type == ASENSOR_TYPE_GYROSCOPE || type == 4) {
         g_ndk_gyro_queue.store(queue, std::memory_order_relaxed);
-        g_gyro_type.store(type, std::memory_order_relaxed);
     } else if (type == ASENSOR_TYPE_ACCELEROMETER) {
         if (queue == g_ndk_gyro_queue.load(std::memory_order_relaxed)) {
             g_game_wants_accel_on_gyro_q.store(true, std::memory_order_relaxed);
@@ -1441,7 +920,7 @@ int hook_ASensorEventQueue_enableSensor(ASensorEventQueue* queue, ASensor const*
 }
 
 // =====================================================================================================
-// 2. LIBSENSOR / JAVA PIPELINE (BGMI) — Uses strictly android::SensorEventQueue* in libsensor.so
+// 2. LIBSENSOR / JAVA PIPELINE (BGMI) — Calibrated android::SensorEventQueue* in libsensor.so
 // =====================================================================================================
 
 ssize_t hook_SensorEventQueue_read(void* queue, ASensorEvent* events, size_t count) {
@@ -1457,7 +936,7 @@ ssize_t hook_SensorEventQueue_read(void* queue, ASensorEvent* events, size_t cou
             const float wx = vg.out_x.load(std::memory_order_relaxed);
             const float wy = vg.out_y.load(std::memory_order_relaxed);
             const float wz = vg.out_z.load(std::memory_order_relaxed);
-            write_synthetic_gyro(events[0], handle, g_gyro_type.load(std::memory_order_relaxed), wx, wy, wz, vg.latest_ts.load(std::memory_order_relaxed));
+            write_synthetic_gyro(events[0], handle, wx, wy, wz, vg.latest_ts.load(std::memory_order_relaxed));
             return 1;
         }
     }
@@ -1480,9 +959,8 @@ ssize_t hook_SensorEventQueue_read(void* queue, ASensorEvent* events, size_t cou
             ASensorEvent& e = events[i];
             if (e.timestamp > batch_ts) batch_ts = e.timestamp;
 
-            if (e.type == ASENSOR_TYPE_GYROSCOPE || e.type == 4 || e.type == ASENSOR_TYPE_GYROSCOPE_UNCALIBRATED || e.type == 16) {
+            if (e.type == ASENSOR_TYPE_GYROSCOPE || e.type == 4) {
                 g_gyro_handle.store(e.sensor, std::memory_order_relaxed);
-                g_gyro_type.store(e.type, std::memory_order_relaxed);
                 if (!is_gyro_q) {
                     g_seq_gyro_queue.store(queue, std::memory_order_relaxed);
                     is_gyro_q = true;
@@ -1493,13 +971,13 @@ ssize_t hook_SensorEventQueue_read(void* queue, ASensorEvent* events, size_t cou
                     orig_seq_enableSensor(queue, acc_h, 0, 0, 0);
                 }
 
-                write_synthetic_gyro(e, e.sensor, e.type, wx, wy, wz, e.timestamp);
+                write_synthetic_gyro(e, e.sensor, wx, wy, wz, e.timestamp);
                 emitted_gyro_in_batch = true;
                 g_last_emitted_seq = vg.seq.load(std::memory_order_relaxed);
             } else if (e.type == ASENSOR_TYPE_ACCELEROMETER && is_gyro_q && !game_wants_acc) {
                 int32_t handle = g_gyro_handle.load(std::memory_order_relaxed);
                 if (handle != -1) {
-                    write_synthetic_gyro(e, handle, g_gyro_type.load(std::memory_order_relaxed), wx, wy, wz, e.timestamp);
+                    write_synthetic_gyro(e, handle, wx, wy, wz, e.timestamp);
                     emitted_gyro_in_batch = true;
                     g_last_emitted_seq = vg.seq.load(std::memory_order_relaxed);
                 }
@@ -1512,7 +990,7 @@ ssize_t hook_SensorEventQueue_read(void* queue, ASensorEvent* events, size_t cou
             if (handle != -1) {
                 g_last_emitted_seq = cur_seq;
                 if ((size_t)n < count) {
-                    write_synthetic_gyro(events[n], handle, g_gyro_type.load(std::memory_order_relaxed), wx, wy, wz, batch_ts);
+                    write_synthetic_gyro(events[n], handle, wx, wy, wz, batch_ts);
                     n++;
                 } else {
                     g_pending_synth = true;
@@ -1527,13 +1005,13 @@ ssize_t hook_SensorEventQueue_read(void* queue, ASensorEvent* events, size_t cou
         ASensorEvent& e = events[i];
         if (e.type == ASENSOR_TYPE_ACCELEROMETER) {
             feed_accel(e);
-        } else if (e.type == ASENSOR_TYPE_MAGNETIC_FIELD) {
+        } else if (e.type == ASENSOR_TYPE_MAGNETIC_FIELD || e.type == 2) {
             feed_mag_cal(e);
-        } else if (e.type == ASENSOR_TYPE_GYROSCOPE || e.type == 4 || e.type == ASENSOR_TYPE_GYROSCOPE_UNCALIBRATED || e.type == 16) {
+        } else if (e.type == ASENSOR_TYPE_GYROSCOPE || e.type == 4) {
             const float wx = vg.out_x.load(std::memory_order_relaxed);
             const float wy = vg.out_y.load(std::memory_order_relaxed);
             const float wz = vg.out_z.load(std::memory_order_relaxed);
-            write_synthetic_gyro(e, e.sensor, e.type, wx, wy, wz, e.timestamp);
+            write_synthetic_gyro(e, e.sensor, wx, wy, wz, e.timestamp);
         }
     }
     return n;
@@ -1545,13 +1023,7 @@ int hook_SensorEventQueue_enableSensor(const void* queue, int32_t handle, int32_
     }
     ensure_sensor_thread_started();
 
-    if (handle == g_gyro4_handle.load(std::memory_order_relaxed)) {
-        g_gyro_handle.store(handle, std::memory_order_relaxed);
-        g_gyro_type.store(ASENSOR_TYPE_GYROSCOPE, std::memory_order_relaxed);
-        g_seq_gyro_queue.store(const_cast<void*>(queue), std::memory_order_relaxed);
-    } else if (handle == g_gyro16_handle.load(std::memory_order_relaxed)) {
-        g_gyro_handle.store(handle, std::memory_order_relaxed);
-        g_gyro_type.store(ASENSOR_TYPE_GYROSCOPE_UNCALIBRATED, std::memory_order_relaxed);
+    if (handle == g_gyro_handle.load(std::memory_order_relaxed)) {
         g_seq_gyro_queue.store(const_cast<void*>(queue), std::memory_order_relaxed);
     } else if (handle == g_acc_handle.load(std::memory_order_relaxed)) {
         if (queue == g_seq_gyro_queue.load(std::memory_order_relaxed)) {
@@ -1592,7 +1064,6 @@ void install_hook(bool is_codm) {
         if (target_en)   DobbyHook(target_en,   (dobby_dummy_func_t)hook_ASensorEventQueue_enableSensor,   (dobby_dummy_func_t*)&orig_enableSensor);
     }
 
-    // Only hook libsensor.so for BGMI / PUBG (Java SensorManager pipeline)
     if (!is_codm) {
         void* libsensor = dlopen("libsensor.so", RTLD_NOW);
         if (libsensor) {
@@ -1657,16 +1128,14 @@ public:
             return;
         }
 
-        if (is_codm) {
-            codm_abi::prepare_pre_specialize(api);
-        }
+        codm_opt::detect_cpu_topology();
     }
 
     void postAppSpecialize(const zygisk::AppSpecializeArgs*) override {
         if (enable_hack) {
             install_hook(is_codm);
             if (is_codm) {
-                codm_abi::install_post_hooks(api, env);
+                codm_opt::start();
             }
         }
     }
@@ -1681,6 +1150,4 @@ private:
     bool enable_hack = false;
     bool is_codm = false;
 };
-
 REGISTER_ZYGISK_MODULE(GyroModifier)
-REGISTER_ZYGISK_COMPANION(codm_abi::companion_entry)
