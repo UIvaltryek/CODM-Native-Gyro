@@ -2,10 +2,8 @@
 #include <android/looper.h>
 #include <dirent.h>
 #include <dlfcn.h>
-#include <malloc.h>
 #include <pthread.h>
 #include <sched.h>
-#include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/prctl.h>
 #include <unistd.h>
@@ -270,14 +268,10 @@ private:
 }  // namespace gl
 
 // =====================================================================================================
-// CODM PERFORMANCE OPTIMIZER (Zero inline hooks; Big/LITTLE Pinning + Load-Aware ADPF + Memory Tuning)
+// CODM PERFORMANCE OPTIMIZER (Crash-Safe: Pure Big/LITTLE Core Pinning + Thread Priority Only)
 // =====================================================================================================
 
 namespace codm_opt {
-
-#ifndef M_DECAY_TIME
-#define M_DECAY_TIME (-100)
-#endif
 
 static cpu_set_t g_big_mask;
 static cpu_set_t g_little_mask;
@@ -294,7 +288,6 @@ static bool read_long_file(const char* path, long& out) {
     return ok;
 }
 
-// Call in preAppSpecialize while sysfs cpufreq/cpu_capacity is readable
 static void detect_cpu_topology() {
     CPU_ZERO(&g_big_mask);
     CPU_ZERO(&g_little_mask);
@@ -331,7 +324,7 @@ static void detect_cpu_topology() {
             else CPU_SET(i, &g_little_mask);
         }
     } else if (ncpu == 8) {
-        // Fallback for standard 2+6 big.LITTLE SoCs (e.g., MT6835 / Dimensity 6400)
+        // Fallback for 2+6 big.LITTLE SoCs (e.g., MT6835 / Dimensity 6400)
         for (long i = 0; i < 6; ++i) CPU_SET(i, &g_little_mask);
         for (long i = 6; i < 8; ++i) CPU_SET(i, &g_big_mask);
     }
@@ -357,7 +350,7 @@ static bool is_critical_game_thread(const char* name) {
            strcmp(name, "RenderThread") == 0;
 }
 
-static bool is_background_noise_thread(const char* name) {
+static bool is_background_or_worker_thread(const char* name) {
     return strcmp(name, "HeapTaskDaemon") == 0 ||
            strcmp(name, "FinalizerDaemon") == 0 ||
            strcmp(name, "ReferenceQueueD") == 0 ||
@@ -379,7 +372,9 @@ static bool is_background_noise_thread(const char* name) {
            starts_with(name, "FMOD") ||
            starts_with(name, "hwuiTask") ||
            starts_with(name, "queued-work-loo") ||
-           starts_with(name, "pool-");
+           starts_with(name, "pool-") ||
+           starts_with(name, "Job.Worker") ||
+           starts_with(name, "Background Job.");
 }
 
 static bool is_low_priority_daemon(const char* name) {
@@ -393,104 +388,16 @@ static bool is_low_priority_daemon(const char* name) {
            starts_with(name, "Bugly");
 }
 
-// Prefetch libunity.so executable/rodata pages once to prevent in-match page-fault hitches
-static bool prefetch_libunity_once() {
-    FILE* fp = fopen("/proc/self/maps", "r");
-    if (!fp) return false;
-
-    bool found = false;
-    char line[512];
-    while (fgets(line, sizeof(line), fp)) {
-        if (!strstr(line, "libunity.so")) continue;
-        unsigned long long start = 0, end = 0;
-        char perms[8] = {0};
-        if (sscanf(line, "%llx-%llx %4s", &start, &end, perms) == 3) {
-            if (perms[0] == 'r' && perms[1] == '-' && end > start) {
-                size_t len = static_cast<size_t>(end - start);
-                if (len <= 160u * 1024u * 1024u) {
-                    madvise(reinterpret_cast<void*>(static_cast<uintptr_t>(start)), len, MADV_WILLNEED);
-                    found = true;
-                }
-            }
-        }
-    }
-    fclose(fp);
-    return found;
-}
-
-static uint64_t read_tid_cpu_ticks(pid_t tid) {
-    char path[64];
-    snprintf(path, sizeof(path), "/proc/self/task/%d/stat", tid);
-    FILE* f = fopen(path, "r");
-    if (!f) return 0;
-
-    char buf[512];
-    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
-    fclose(f);
-    if (n == 0) return 0;
-    buf[n] = '\0';
-
-    char* rp = strrchr(buf, ')');
-    if (!rp) return 0;
-
-    // After ") ": state(3) ppid(4) pgrp(5) sess(6) tty(7) tpgid(8) flags(9)
-    // minflt(10) cminflt(11) majflt(12) cmajflt(13) utime(14) stime(15)
-    unsigned long long utime = 0, stime = 0;
-    if (sscanf(rp + 2, "%*c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %llu %llu",
-               &utime, &stime) == 2) {
-        return static_cast<uint64_t>(utime + stime);
-    }
-    return 0;
-}
-
-// Dynamic ADPF (APerformanceHintManager) wrappers for API 29 NDK compatibility
-struct APerformanceHintManager;
-struct APerformanceHintSession;
-using adpf_get_mgr_t = APerformanceHintManager* (*)();
-using adpf_create_t  = APerformanceHintSession* (*)(APerformanceHintManager*, const int32_t*, size_t, int64_t);
-using adpf_report_t  = int (*)(APerformanceHintSession*, int64_t);
-using adpf_close_t   = void (*)(APerformanceHintSession*);
-
 static void* optimizer_thread_main(void*) {
     pthread_setname_np(pthread_self(), "AsyncTask #9");
     pin_current_thread_little();
     setpriority(PRIO_PROCESS, gettid(), 10);
 
-    // Keep Scudo allocator pages warm for 10s to cut combat mmap/page-fault churn
-    mallopt(M_DECAY_TIME, 10);
+    // Wait for cold startup before first task scan
+    sleep(6);
 
-    void* libandroid = dlopen("libandroid.so", RTLD_NOW);
-    auto adpf_get_mgr = libandroid ? reinterpret_cast<adpf_get_mgr_t>(dlsym(libandroid, "APerformanceHint_getManager")) : nullptr;
-    auto adpf_create  = libandroid ? reinterpret_cast<adpf_create_t>(dlsym(libandroid, "APerformanceHint_createSession")) : nullptr;
-    auto adpf_report  = libandroid ? reinterpret_cast<adpf_report_t>(dlsym(libandroid, "APerformanceHint_reportActualWorkDuration")) : nullptr;
-    auto adpf_close   = libandroid ? reinterpret_cast<adpf_close_t>(dlsym(libandroid, "APerformanceHint_closeSession")) : nullptr;
-
-    APerformanceHintManager* hint_mgr = adpf_get_mgr ? adpf_get_mgr() : nullptr;
-    APerformanceHintSession* hint_sess = nullptr;
-
-    int32_t sess_tids[4] = {0};
-    size_t sess_count = 0;
-
-    bool prefetched_unity = false;
-    pid_t unity_main_tid = -1;
-    uint64_t prev_ticks = 0;
-    long clk_tck = sysconf(_SC_CLK_TCK);
-    if (clk_tck <= 0) clk_tck = 100;
-
-    static constexpr unsigned int kScanSec = 3;
-    static constexpr int64_t kTargetFrameNs = 11111111LL;  // 90 FPS target
-
+    int fast_passes = 6;
     for (;;) {
-        sleep(kScanSec);
-
-        if (!prefetched_unity) {
-            prefetched_unity = prefetch_libunity_once();
-        }
-
-        int32_t found_tids[4] = {0};
-        size_t found_count = 0;
-        pid_t current_unity_main = -1;
-
         DIR* dir = opendir("/proc/self/task");
         if (dir) {
             struct dirent* ent;
@@ -515,10 +422,7 @@ static void* optimizer_thread_main(void*) {
                             sched_setaffinity(tid, sizeof(g_big_mask), &g_big_mask);
                         }
                         setpriority(PRIO_PROCESS, tid, -8);
-
-                        if (found_count < 4) found_tids[found_count++] = static_cast<int32_t>(tid);
-                        if (strcmp(name, "UnityMain") == 0) current_unity_main = tid;
-                    } else if (is_background_noise_thread(name)) {
+                    } else if (is_background_or_worker_thread(name)) {
                         if (g_has_hetero_cores) {
                             sched_setaffinity(tid, sizeof(g_little_mask), &g_little_mask);
                         }
@@ -532,39 +436,11 @@ static void* optimizer_thread_main(void*) {
             closedir(dir);
         }
 
-        // Maintain ADPF hint session for UnityMain + UnityGfxDeviceW + RenderThread
-        if (hint_mgr && adpf_create && adpf_report && found_count > 0) {
-            bool changed = (found_count != sess_count);
-            for (size_t i = 0; !changed && i < found_count; ++i) {
-                if (found_tids[i] != sess_tids[i]) changed = true;
-            }
-            if (changed) {
-                if (hint_sess && adpf_close) {
-                    adpf_close(hint_sess);
-                    hint_sess = nullptr;
-                }
-                hint_sess = adpf_create(hint_mgr, found_tids, found_count, kTargetFrameNs);
-                if (hint_sess) {
-                    memcpy(sess_tids, found_tids, found_count * sizeof(int32_t));
-                    sess_count = found_count;
-                } else {
-                    sess_count = 0;
-                }
-            }
-
-            // Load-aware boost: pulse PowerHAL only while UnityMain is actively rendering (>30% core load)
-            if (hint_sess && current_unity_main > 0) {
-                uint64_t ticks = read_tid_cpu_ticks(current_unity_main);
-                if (current_unity_main == unity_main_tid && ticks > prev_ticks) {
-                    uint64_t delta = ticks - prev_ticks;
-                    uint64_t active_threshold = static_cast<uint64_t>(clk_tck * kScanSec * 30 / 100);
-                    if (delta >= active_threshold) {
-                        adpf_report(hint_sess, 11800000LL);
-                    }
-                }
-                unity_main_tid = current_unity_main;
-                prev_ticks = ticks;
-            }
+        if (fast_passes > 0) {
+            fast_passes--;
+            sleep(4);
+        } else {
+            sleep(10);
         }
     }
     return nullptr;
