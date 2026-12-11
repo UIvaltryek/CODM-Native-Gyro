@@ -987,7 +987,8 @@ public:
             "com.pubg.imobile",
             "com.pubg.krmobile",
             "com.vng.pubgmobile",
-            "com.rekoo.pubgm"
+            "com.rekoo.pubgm",
+            "com.krafton.bgmilite"
         };
         for (const char* t : codm_targets) {
             if (strcmp(process, t) == 0) { enable_hack = true; is_codm = true; break; }
